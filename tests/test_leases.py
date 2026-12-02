@@ -45,7 +45,8 @@ def test_a_reused_pid_is_another_process(trees):
     assert not flow.job_live(job(trees[0], started=1))
 
 
-def test_holds_end_by_themselves(trees):
+def test_holds_end_by_themselves(trees, monkeypatch):
+    monkeypatch.setattr(flow, "booted", lambda: 0)  # a CI machine has only just started
     assert flow.hold_live(hold(trees[0], minutes=29))
     assert not flow.hold_live(hold(trees[0], minutes=31))
     assert not flow.hold_live(hold(trees[0] / "gone"))
