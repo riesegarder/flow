@@ -119,9 +119,19 @@ flow push                              (sessions) mirror this worktree, HEAD + u
                                        (reinstalls the stage's packages first), but only when nobody is connected or the
                                        plugin reconnects by itself; otherwise a package change refuses (`flow up s`) and a
                                        project change warns.
+flow luau <file | -e code> [--dm Edit|Server|Client] [--play] [--timeout 120] [--slot s] [--no-wait] [--json]
+                                       (sessions) run Luau in a slot's Studio with this worktree's code and print what it
+                                       returns (tables as JSON). Takes any free connected slot for this one job and gives it
+                                       back; queues when none is free (--no-wait: exit 3). Pushes first unless the stage
+                                       already has this exact commit. --play starts play first and stops it after. Exit 1
+                                       the code failed, 3 no slot, Studio busy or timed out, 4 no Studio reachable,
+                                       5 stale stamp
+flow studio check [slot] [--json]      which slots' Studios flow can reach, their mode and the exe it uses; reads only,
+                                       exit 4 when none (or that slot) is reachable
 flow verify [slot] [--timeout 20]      (sessions) read the last push's stamp back from Studio: exit 0 synced, 5 Studio has
                                        another stamp (Rojo isn't syncing), 6 flow couldn't read it
-flow release [slot]                    (sessions) free this worktree's slot; naming a slot frees any slot (yours only)
+flow release [slot]                    (sessions) end this worktree's hold (it ends by itself after 30 min without a push or
+                                       job; a running job keeps the slot until it's done); naming a slot frees any slot (yours only)
 flow release --stale [--older-than 2]  free every slot whose session saw no push for 2 hours or whose worktree is gone
 flow down [slot ... | all]             stop those slots' rojo servers; `down all` (or --all) stops every one
 flow down --port N                     stop whatever rojo listens on port N (a stale server `flow status` warns about)
@@ -138,7 +148,7 @@ flow prune [--yes] [--branches] [--dirty] [--keep n ...] [--older-than 3]
                                        get a flow-archive/<name> branch). --branches also deletes fully-merged branches.
 flow where [--json]                    this worktree's slot, place id, port, stage, Studio connected, studio_id
 flow status [--json]                   every slot: server, Studio connected (heuristic), which session holds it and how
-                                       long ago it pushed, the crash lines of the Rojo log when a server died, plugin warnings.
+                                       long ago it pushed, the running job and the queue, the crash lines of the Rojo log when a server died, plugin warnings.
                                        status, where, doctor, wait and push first adopt servers flow lost track of
                                        (a rojo it started, on a port no slot has): the slot's port is moved to it, no restart
 flow wait [slot] [--timeout 600]       block until a Studio connects, then check it has the last stamp; exit 3 on timeout,
@@ -151,11 +161,13 @@ flow check [files] [--base REF]        setup, then stylua --check (respecting .s
                                        are errors, lints are warnings). Blink output is regenerated first and never flagged.
 ```
 
-A server is "running" when a rojo listens on its slot's port, whatever pid was recorded. Slot leases are taken under a lock, so sessions starting at the same moment never get the same slot.
+A server is "running" when a rojo listens on its slot's port, whatever pid was recorded. Slot leases are taken under a lock, so sessions starting at the same moment never get the same slot. `doctor` and `push` take a hold (for a session's interactive work); jobs like `flow luau` take a slot for as long as they run, and a job whose process died holds nothing. Waiting jobs are served in order of arrival.
+
+**Reaching Studio.** flow tries the last `StudioMCP.exe` that worked, the running Studio's own, then every other installed one. A call that hangs or loses its reply ("Target is not reachable") gets a fresh exe; reads are repeated once, writes only after flow looked and saw they didn't happen. Luau jobs leave their result in a StringValue in TestService, so a lost reply never runs code twice. A busy Studio is waited for. Play left by a job that died is stopped; play flow didn't start is never touched. What flow worked around is in `.git/flow/studio.log`.
 
 **rojo-flow.** Slots are served by [rojo-flow](https://github.com/riesegarder/rojo-flow), not stock Rojo: its own server plus a Studio plugin without UI (`RojoFlowPlugin.rbxm`, next to the stock `RojoManagedPlugin.rbxm`). flow installs the plugin itself whenever it's missing or another rojo-flow version installed it; open Studios load it without a restart. flow lists every served slot's place and port in `~/.flow/places.json`; rojo-flow servers serve that file on `127.0.0.1:34870` (slots never get that port), and the plugin in each Studio looks its place up there every 3 s. A listed place syncs by itself, with no Connect and no confirmation; any other place is left alone. When its server dies the plugin keeps retrying, so restarting a slot Studio was connected to (`restart`, `update`, `up`, `slot`, or push restarting a crashed server) toasts "reconnecting", waits, and toasts "reconnected". `flow ports` needs nothing in Studio either: the plugin looks the new port up. rojo-flow servers refuse the stock Rojo plugin, so a slot is never synced twice. `FLOW_ROJO_RECONNECT=1`/`0` overrides the plugin detection.
 
-**Stamp check.** flow talks to Roblox's own `StudioMCP.exe` (the server behind the roblox-studio MCP; flow starts the newest one under `%LOCALAPPDATA%\Roblox\Versions`, `FLOW_STUDIO_MCP` overrides it). After a push it finds the Studio that has the slot's place open and reads `stamp.instance` in its Edit datamodel, read-only, until it equals the new stamp (20 s at most). Synced: it prints `Studio synced` and the studio_id to use. Another value: exit 5, test nothing. When it can't ask (Studio closed, its MCP server off), it prints the Luau to check by hand as before. Studio not connected: it says so; `flow wait` checks the stamp once Studio is back.
+**Stamp check.** flow talks to Roblox's own `StudioMCP.exe` (the server behind the roblox-studio MCP; see Reaching Studio; `FLOW_STUDIO_MCP` overrides which exes it tries, separated by `;`). After a push it finds the Studio that has the slot's place open and reads `stamp.instance` in its Edit datamodel, read-only, until it equals the new stamp (20 s at most). Synced: it prints `Studio synced` and the studio_id to use. Another value: exit 5, test nothing. When it can't ask (Studio closed, its MCP server off), it prints the Luau to check by hand as before. Studio not connected: it says so; `flow wait` checks the stamp once Studio is back.
 
 **State.** Slots are in `flow.json` (shared). This machine's ports, leases, running servers and Rojo logs are in the repo's git folder, `.git/flow/` (per machine, per project, never committed; `FLOW_STATE_DIR` overrides it). Which ports each project uses is recorded machine-wide in `~/.flow/ports.json`, and which place each served slot syncs in `~/.flow/places.json` (for rojo-flow). Nothing is kept in `%LOCALAPPDATA%` any more: the Claude desktop app is a packaged app, and Windows gives everything it starts a private copy of `%LOCALAPPDATA%`, so flow in a session and flow in a normal terminal saw two different state files. The first 1.2 run takes over a project's 1.1 state from `%LOCALAPPDATA%\flow\<project>`, and the first user command after that saves its slots in `flow.json`.
 
@@ -168,6 +180,16 @@ A server is "running" when a rojo listens on its slot's port, whatever pid was r
 **Ports.** The main place syncs on `servePort` in `default.project.json`; a new slot gets main + its position in `flow.json` (or the next free port), never one another project on the machine uses. `flow ports` renumbers every slot that way again, e.g. after `servePort` changed. `flow register` keeps `servePort` if no one else uses it, otherwise moves it. `flow slot --port` refuses a port that is taken, `flow up` refuses a slot on the main place's port, and `flow status` warns about a clash.
 
 **Output.** Colored results, a braille spinner with a description for every slow step (installs, Blink, type check, waiting for Rojo or Studio, syncing a push), and plain text when piped. `NO_COLOR=1` turns colors off, `FLOW_NO_SPINNER=1` the spinner, `FLOW_FORCE_COLOR=1` / `FLOW_FORCE_SPINNER=1` force them on. Colors and labels live in `flowui.py`.
+
+## Tests
+
+```
+python -m venv build/venv
+build/venv/Scripts/python -m pip install pytest pytest-xdist
+build/venv/Scripts/python -m pytest -q -n 4 tests
+```
+
+They run flow's real commands in throwaway repos with a fake `StudioMCP.exe` (`tests/fake_mcp.py`) and no Rojo server: no Studio, no toasts. `git config core.hooksPath .githooks` runs them before every push; the release workflow runs them before building.
 
 ## Releasing
 

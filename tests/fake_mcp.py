@@ -1,0 +1,175 @@
+"""A stand-in for StudioMCP.exe: JSON-RPC over stdio, its state in FAKE_DIR/studio.json (shared by every fake exe,
+like the one Studio the real ones talk to). FAKE_DIR/fail.json says what goes wrong next: {tool: [how, ...]}, each
+used once ("always:<how>" stays). How:
+  drop   do the work, answer "Target is not reachable"      lose   don't do the work, answer the same
+  hang   do the work, never answer                          crash  exit before doing the work
+  busy / error   answer an error
+For "initialize": hang, crash."""
+import json
+import os
+import re
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+DIR = Path(os.environ["FAKE_DIR"])
+
+
+@contextmanager
+def locked():
+    path = DIR / "fake.lock"
+    end = time.time() + 20
+    while True:
+        if time.time() > end:
+            os._exit(2)  # never outlive the test
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL))
+            break
+        except (FileExistsError, PermissionError):
+            time.sleep(0.005)
+    try:
+        yield
+    finally:
+        for _ in range(200):
+            try:
+                path.unlink()
+                break
+            except PermissionError:
+                time.sleep(0.005)
+
+
+def read(name):
+    return json.loads((DIR / name).read_text(encoding="utf-8")) if (DIR / name).exists() else {}
+
+
+def write(name, data):
+    (DIR / name).write_text(json.dumps(data), encoding="utf-8")
+
+
+def next_failure(tool):
+    plan = read("fail.json")
+    left = plan.get(tool) or []
+    if not left:
+        return None
+    if left[0].startswith("always:"):
+        return left[0][7:]
+    how = left.pop(0)
+    write("fail.json", plan)
+    return how
+
+
+def crash():
+    (DIR / "fake.lock").unlink(missing_ok=True)  # it may be held, and os._exit skips cleanup
+    os._exit(1)
+
+
+class ToolError(Exception):
+    pass
+
+
+def luau(studio, code, dm):
+    dms = ["Edit"] if studio["mode"] == "Edit" else ["Client", "Server"]
+    if dm not in dms:
+        raise ToolError(f"{dm} datamodel is not available in {studio['mode']} mode")
+    jobs = studio.setdefault("jobs", {})
+    name = re.search(r"FlowJob_\w+", code)
+    if "task.spawn(function() local R" in code:
+        if name.group() in jobs:
+            return "flowjob started"
+        body = code.split("pcall(function() ", 1)[1].split("\nend))", 1)[0]
+        if "SYNTAX" in body:
+            raise ToolError("sabuiltin_Assistant.rbxm.Tools.ExecuteLuauTool:101: Failed to parse command code")
+        sleep = re.search(r"sleep (\d+(?:\.\d+)?)", body)
+        jobs[name.group()] = {"done": time.time() + (float(sleep.group(1)) if sleep else 0),
+                              "ok": "error(" not in body, "value": body.strip(), "dm": dm}
+        studio["runs"] = studio.get("runs", 0) + 1
+        return "flowjob started"
+    if "<<flowjob" in code:
+        job = jobs.get(name.group())
+        if not job:
+            return "<<flowjob|none|"
+        state = "run" if time.time() < job["done"] else "ok" if job["ok"] else "err"
+        return f"<<flowjob|{state}|{job['value']}|flowjob>>"
+    if "Destroy()" in code:
+        jobs.pop(name.group(), None)
+        return ""
+    if "SetAttribute" in code:
+        studio["mark"] = re.search(r'"FlowPlay", "(\w+)"', code).group(1)
+        return ""
+    if "GetAttribute" in code:
+        return f"mark={studio.get('mark') or 'nil'}"
+    if "flowstamp=" in code:
+        path = Path(studio["stamp"])
+        return "flowstamp=" + (path.read_text(encoding="utf-8") if path.exists() else "nil")
+    raise ToolError(f"the fake doesn't know this code: {code[:200]}")
+
+
+def call(name, args):
+    data = read("studio.json")
+    if name == "list_roblox_studios":
+        return json.dumps({"studios": [{"id": i, "placeId": s["placeId"], "mode": s["mode"]}
+                                       for i, s in data.items()]})
+    studio = data.get(args.get("studio_id"))
+    if not studio:
+        raise ToolError("The requested `studio_id` is not connected")
+    if name == "get_studio_state":
+        out = (f"- Current Studio Mode: {studio['mode']}\n- Available DataModels: "
+               + ("Edit" if studio["mode"] == "Edit" else "Client, Server"))
+    elif name == "start_stop_play":
+        if args["is_start"] == (studio["mode"] == "Play"):
+            raise ToolError("already in that mode")
+        studio["mode"] = "Play" if args["is_start"] else "Edit"
+        studio["plays"] = studio.get("plays", 0) + (1 if args["is_start"] else 0)
+        studio["mark"] = None
+        out = "ok"
+    else:
+        out = luau(studio, args["code"], args["datamodel_type"])
+    write("studio.json", data)
+    return out
+
+
+def handle(msg):
+    if msg["method"] == "initialize":
+        with locked():
+            how = next_failure("initialize")
+        if how == "crash":
+            crash()
+        if how == "hang":
+            return None
+        return {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "fake", "version": "1"}}
+    if msg["method"] != "tools/call":
+        return None
+    name, args = msg["params"]["name"], msg["params"]["arguments"]
+    with locked():
+        how = next_failure(name)
+        if how == "crash":
+            crash()
+        unreachable = {"content": [{"type": "text", "text": "Target is not reachable"}], "isError": True}
+        if how == "lose":
+            return unreachable
+        if how == "busy":
+            return {"content": [{"type": "text", "text": "Place is not open"}], "isError": True}
+        if how == "error":
+            return {"content": [{"type": "text", "text": "something broke"}], "isError": True}
+        try:
+            text, bad = call(name, args), False
+        except ToolError as e:
+            text, bad = str(e), True
+    if how == "drop":
+        return unreachable
+    if how == "hang":
+        return None
+    return {"content": [{"type": "text", "text": text}], "isError": bad}
+
+
+def answer(msg):
+    result = handle(msg)
+    if result is not None and "id" in msg:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
+        sys.stdout.flush()
+
+
+for line in sys.stdin:
+    answer(json.loads(line))
+os._exit(0)

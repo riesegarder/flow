@@ -12,6 +12,8 @@
   flow doctor [slot]           (session) claim a free slot + preflight
   flow push                    (session) mirror this worktree onto its slot's stage, stamp, check Studio has it
   flow verify                  (session) check Studio has the last stamp
+  flow luau                    (session) run Luau in a free slot's Studio, with this worktree's code
+  flow studio check            which Studios flow can reach
   flow release                 (session) free the slot when done
   flow status / where / wait / log / port / prune / check
 """
@@ -81,7 +83,9 @@ REGISTRY = Path.home() / ".flow" / "ports.json"  # machine-wide: the ports every
 STATE = HERE / "state.json"  # running servers: {slot: {pid, port, worktree, started}}
 LEASES = HERE / "leases.json"  # which session holds which slot
 LOCAL = HERE / "machine.json"  # this machine's slot ports, default slot, machine-only slots
-LEASE_HOURS = 8  # a lease nobody pushed under for this long is free again
+QUEUE = HERE / "queue"  # jobs waiting for a slot, one file each, named so they sort by arrival
+PLAY = HERE / "play.json"  # play sessions flow started: {slot: {job, pid, started}}
+HOLD_MINUTES = 30  # a session's hold on a slot ends after this long without a push or a job
 
 
 def run(cmd, cwd=None, check=False, label=None):
@@ -119,7 +123,7 @@ def load_json(path, default, strict=False):
     """A JSON file, or default when it doesn't exist. A BOM is fine (PowerShell 5.1 writes one). A broken state
     file is reported and treated as missing; a broken settings file (strict) stops flow."""
     try:
-        text = Path(path).read_text(encoding="utf-8-sig")
+        text = patient(lambda: Path(path).read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return default
     try:
@@ -136,7 +140,17 @@ def write_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    patient(lambda: os.replace(tmp, path))
+
+
+def patient(fn):
+    """Windows refuses to open or replace a file for the moment another flow has it open: try for a second."""
+    for _ in range(20):
+        try:
+            return fn()
+        except PermissionError:
+            time.sleep(0.05)
+    return fn()
 
 
 def read_raw(path):
@@ -631,9 +645,41 @@ def create_outside_job(line, cwd, what, show=False):
 _SNAP = None
 
 
+def process_names():
+    """{pid: exe name in lower case}. Asks Windows directly: tasklist took up to 46 s on a busy PC, and waiting
+    jobs ask every second."""
+    if not WINDOWS:
+        return {}
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                    ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                    ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                    ("name", ctypes.c_wchar * 260)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k32.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if h in (None, ctypes.c_void_p(-1).value):
+        die(f"Windows refused flow the process list (error {ctypes.get_last_error()})")
+    names, e = {}, Entry(dwSize=ctypes.sizeof(Entry))
+    try:
+        more = k32.Process32FirstW(h, ctypes.byref(e))
+        while more:
+            names[e.pid] = e.name.lower()
+            more = k32.Process32NextW(h, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(h)
+    return names
+
+
 def snapshot(fresh=False):
     """(listening {port: pid}, established connections {port: count}, process names {pid: exe}): one netstat
-    and one tasklist, reused for 2 seconds."""
+    and one process list, reused for 2 seconds."""
     global _SNAP
     if fresh or _SNAP is None or time.time() - _SNAP[0] > 2:
         listen, est = {}, {}
@@ -648,12 +694,7 @@ def snapshot(fresh=False):
                 listen[int(port)] = int(parts[4])
             elif parts[3] == "ESTABLISHED":
                 est[int(port)] = est.get(int(port), 0) + 1
-        names = {}
-        for line in run(["tasklist", "/FO", "CSV", "/NH"]).stdout.splitlines():
-            cells = [c.strip('"') for c in line.split('","')]
-            if len(cells) >= 2 and cells[1].isdigit():
-                names[int(cells[1])] = cells[0].lower()
-        _SNAP = (time.time(), listen, est, names)
+        _SNAP = (time.time(), listen, est, process_names())
     return _SNAP[1:]
 
 
@@ -849,57 +890,149 @@ def rojo_up(port, timeout=25):
 # ---------------------------------------------------------------- Studio MCP: flow reads Studio itself
 
 class StudioError(Exception):
-    pass
+    """kind says what can be done about it:
+    unreachable  no exe answers (missing, crashed, hung before initialize)
+    lost         the reply was lost (dropped, timed out, exe exited): the call may still have run
+    busy         Studio is there but can't take the call now (wrong mode, place loading)
+    refused      Studio answered with an error: retrying changes nothing"""
+
+    def __init__(self, msg, kind="refused"):
+        super().__init__(msg)
+        self.kind = kind
+
+
+LOST = ("target is not reachable",)
+BUSY = ("datamodel is not available", "place is not open")
+PROTOCOL = "2025-11-25"  # the newest one flow speaks; the exe answers with the one to use
+
+
+def studio_log(msg):
+    """What flow worked around (an exe that crashed, a lost reply), for whoever looks later: never a warning."""
+    try:
+        HERE.mkdir(parents=True, exist_ok=True)
+        with open(HERE / "studio.log", "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{os.getpid()}] {msg}\n")
+    except OSError:
+        pass
+
+
+def process_path(pid):
+    """Full path of a running process's exe, or None."""
+    if not WINDOWS:
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.OpenProcess.restype = wintypes.HANDLE
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        buf, n = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+        ok = k32.QueryFullProcessImageNameW(wintypes.HANDLE(h), 0, buf, ctypes.byref(n))
+        return buf.value if ok else None
+    finally:
+        k32.CloseHandle(wintypes.HANDLE(h))
 
 
 class StudioMCP:
-    """Roblox's StudioMCP.exe over stdio, the server behind Claude's roblox-studio MCP. flow uses it to find the
-    Studio a place is open in and to run read-only Luau there (reading the FlowStamp back)."""
+    """Roblox's StudioMCP.exe over stdio, the server behind Claude's roblox-studio MCP: every way flow has into an
+    open Studio. Tries each exe until one answers, starts a fresh one when a call hangs or the exe dies, and
+    repeats a lost call only when it is read-only."""
 
     def __init__(self):
         self.p = None
+        self.path = None
         self.lines = queue.Queue()
         self.n = 0
 
     @staticmethod
-    def exe():
+    def exes():
+        """The exes to try: the last one that worked, the running Studio's own, then every other, newest first."""
         env = os.environ.get("FLOW_STUDIO_MCP")
-        if env:
-            return env if Path(env).exists() else None
+        if env:  # several, separated like PATH: tests and odd setups
+            return [p for p in env.split(os.pathsep) if Path(p).exists()]
         found = []
         for p in (ROBLOX_DIR / "Versions").glob("*/StudioMCP.exe"):
             try:
                 found.append((p.stat().st_mtime, str(p)))
             except OSError:
                 pass
-        return max(found)[1] if found else None
+        first = []
+        for pid, name in snapshot()[2].items():
+            if name == "robloxstudiobeta.exe":
+                path = process_path(pid)
+                if path:
+                    first.append(str(Path(path).with_name("StudioMCP.exe")))
+        last = local().get("studioMcp")
+        if last in first or not first:
+            first.insert(0, last)
+        out, seen = [], set()
+        for p in first + [p for _, p in sorted(found, reverse=True)]:
+            if p and os.path.normcase(p) not in seen and Path(p).exists():
+                seen.add(os.path.normcase(p))
+                out.append(p)
+        return out
 
     def __enter__(self):
-        exe = self.exe()
-        if not exe:
-            raise StudioError(f"StudioMCP.exe not found under {ROBLOX_DIR / 'Versions'}")
-        self.p = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  creationflags=NO_WINDOW)
-        threading.Thread(target=self._read, daemon=True).start()
-        try:
-            self.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
-                                        "clientInfo": {"name": "flow", "version": VERSION}}, timeout=10)
-            self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        except Exception:
-            self.__exit__()
-            raise
+        self._connect()
         return self
 
     def __exit__(self, *exc):
+        self._stop()
+
+    def _connect(self, remember=True):
+        exes = self.exes()
+        if not exes:
+            raise StudioError(f"StudioMCP.exe not found under {ROBLOX_DIR / 'Versions'}", "unreachable")
+        tried = []
+        for exe in exes:
+            try:
+                self._start(exe)
+            except (StudioError, OSError) as e:
+                self._stop()
+                tried.append(f"{Path(exe).parent.name}: {e}")
+                studio_log(f"{exe} didn't start: {e}")
+                continue
+            self.path = exe
+            if remember and not os.environ.get("FLOW_STUDIO_MCP") and local().get("studioMcp") != exe:
+                with lease_lock():
+                    m = local()
+                    m["studioMcp"] = exe
+                    save_local(m)
+            return
+        raise StudioError("no StudioMCP.exe answers (" + "; ".join(tried) + ")", "unreachable")
+
+    def _start(self, exe):
+        self.lines = queue.Queue()
+        self.p = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  creationflags=NO_WINDOW)
+        threading.Thread(target=self._read, args=(self.p, self.lines), daemon=True).start()
+        self.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
+                                    "clientInfo": {"name": "flow", "version": VERSION}}, timeout=MCP_START)
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def _stop(self):
+        try:
+            self.p.stdin.close()  # the exe exits by itself; kill is for one that hangs
+        except Exception:
+            pass
         try:
             self.p.kill()
+            self.p.wait(5)
         except Exception:
             pass
 
-    def _read(self):
-        for line in self.p.stdout:
-            self.lines.put(line)
-        self.lines.put(None)
+    def restart(self):
+        self._stop()
+        self._connect(remember=False)
+
+    @staticmethod
+    def _read(p, lines):
+        for line in p.stdout:
+            lines.put(line)
+        lines.put(None)
 
     def _send(self, msg):
         self.p.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
@@ -910,18 +1043,18 @@ class StudioMCP:
         mid = self.n
         try:
             self._send({"jsonrpc": "2.0", "id": mid, "method": method, "params": params})
-        except OSError as e:
-            raise StudioError(f"Studio MCP exited ({e})")
+        except (OSError, ValueError) as e:
+            raise StudioError(f"Studio MCP exited ({e})", "lost")
         end = time.time() + timeout
         while True:
             try:
                 line = self.lines.get(timeout=max(0.05, end - time.time()))
             except queue.Empty:
                 if time.time() >= end:
-                    raise StudioError(f"Studio MCP didn't answer {method} within {timeout}s")
+                    raise StudioError(f"Studio MCP didn't answer {method} within {timeout}s", "lost")
                 continue
             if line is None:
-                raise StudioError("Studio MCP exited")
+                raise StudioError("Studio MCP exited", "lost")
             try:
                 msg = json.loads(line)
             except ValueError:
@@ -931,21 +1064,53 @@ class StudioMCP:
                     raise StudioError(str(msg["error"].get("message", msg["error"])))
                 return msg.get("result") or {}
 
-    def tool(self, name, args, timeout=15):
+    def call(self, name, args, timeout=15):
+        """One tool call: its content list. Errors are sorted into StudioError kinds."""
         r = self.request("tools/call", {"name": name, "arguments": args}, timeout)
-        text = "\n".join(c.get("text", "") for c in r.get("content", []) if isinstance(c, dict))
+        content = [c for c in r.get("content", []) if isinstance(c, dict)]
         if r.get("isError"):
-            raise StudioError(text.strip()[-300:] or f"{name} failed")
-        return text
+            text = "\n".join(c.get("text", "") for c in content).strip()
+            low = text.lower()
+            kind = ("lost" if any(x in low for x in LOST) else "busy" if any(x in low for x in BUSY) else "refused")
+            raise StudioError(text[-600:] or f"{name} failed", kind)
+        return content
+
+    def tool(self, name, args, timeout=15, read_only=False):
+        """A tool call's text. A lost reply restarts the exe; only a read-only call is then repeated, once."""
+        try:
+            content = self.call(name, args, timeout)
+        except StudioError as e:
+            if e.kind != "lost":
+                raise
+            studio_log(f"{name}: {e}; starting a fresh exe")
+            self.restart()
+            if not read_only:
+                raise
+            content = self.call(name, args, timeout)
+            studio_log(f"{name}: worked on the second try")
+        return "\n".join(c.get("text", "") for c in content)
 
     def studios(self):
-        return json.loads(self.tool("list_roblox_studios", {}) or "{}").get("studios", [])
+        return json.loads(self.tool("list_roblox_studios", {}, read_only=True) or "{}").get("studios", [])
 
     def studios_for(self, place_id):
         return [s["id"] for s in self.studios() if int(s.get("placeId") or 0) == int(place_id)]
 
-    def luau(self, studio_id, code, datamodel="Edit", timeout=15):
-        return self.tool("execute_luau", {"studio_id": studio_id, "datamodel_type": datamodel, "code": code}, timeout)
+    def luau(self, studio_id, code, datamodel="Edit", timeout=15, read_only=False):
+        return self.tool("execute_luau", {"studio_id": studio_id, "datamodel_type": datamodel, "code": code}, timeout,
+                         read_only)
+
+    def mode(self, studio_id):
+        """(mode, available datamodels) of a Studio: ("Edit", {"Edit"}), ("Play", {"Client", "Server"}), ..."""
+        text = self.tool("get_studio_state", {"studio_id": studio_id}, read_only=True)
+        mode = re.search(r"Current Studio Mode:\s*(\w+)", text)
+        dms = re.search(r"Available DataModels:\s*(.+)", text)
+        if not mode:
+            raise StudioError(f"can't read the Studio state: {text.strip()[:200]}")
+        return mode.group(1), {d.strip() for d in (dms.group(1) if dms else "").split(",") if d.strip()}
+
+
+MCP_START = 10  # seconds an exe gets to answer initialize
 
 
 def find_studio(place_id):
@@ -977,7 +1142,7 @@ def stamp_check(place_id, want, timeout=20):
             have = None
             while True:
                 for sid in ids:
-                    out = mcp.luau(sid, code).strip()
+                    out = mcp.luau(sid, code, read_only=True).strip()
                     have = out.split(STAMP_TAG, 1)[1] if STAMP_TAG in out else out
                     if have == want:
                         return "synced", sid, f"{time.time() - start:.1f}s"
@@ -1443,7 +1608,7 @@ def lease_lock():
         try:
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):  # PermissionError: it is being deleted right now
             try:
                 if time.time() - path.stat().st_mtime > 30:  # left by a flow that was killed
                     path.unlink(missing_ok=True)
@@ -1456,7 +1621,7 @@ def lease_lock():
     try:
         yield
     finally:
-        path.unlink(missing_ok=True)
+        patient(lambda: path.unlink(missing_ok=True))
 
 
 STALE_HOURS = 2  # `flow release --stale` frees slots that saw no push for this long
@@ -1467,21 +1632,75 @@ def ago(t):
     return f"{s / 60:.0f} min ago" if s < 5400 else f"{s / 3600:.1f}h ago"
 
 
+def proc_start(pid):
+    """When a process started, or None when it isn't running. A pid alone can be another process by now."""
+    if not WINDOWS:
+        try:
+            os.kill(pid, 0)
+            return 1
+        except OSError:
+            return None
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.OpenProcess.restype = wintypes.HANDLE
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        code, t = wintypes.DWORD(), [ctypes.c_ulonglong() for _ in range(4)]
+        k32.GetExitCodeProcess(wintypes.HANDLE(h), ctypes.byref(code))
+        if code.value != 259:  # STILL_ACTIVE
+            return None
+        k32.GetProcessTimes(wintypes.HANDLE(h), *(ctypes.byref(x) for x in t))
+        return t[0].value
+    finally:
+        k32.CloseHandle(wintypes.HANDLE(h))
+
+
+def owner_alive(entry):
+    """The process that wrote this lease, queue entry or play record still runs."""
+    return bool(entry.get("pid")) and proc_start(entry["pid"]) == entry.get("started")
+
+
+# A lease is {kind, tree, at}: "hold" (a session's, for interactive work) or "job" (one running command's). A
+# running job adds {job, what, pid, started}, also to its own session's hold.
+JOB_KEYS = ("job", "what", "pid", "started")
+
+
+def job_live(lease):
+    return bool(lease and lease.get("job")) and owner_alive(lease)
+
+
+def hold_live(lease):
+    return (bool(lease) and lease.get("kind") != "job" and Path(lease["tree"]).exists()
+            and time.time() - lease["at"] < HOLD_MINUTES * 60)
+
+
 def lease_live(lease):
-    return Path(lease["tree"]).exists() and time.time() - lease["at"] < LEASE_HOURS * 3600
+    return hold_live(lease) or job_live(lease)
 
 
 def lease_of(tree):
     for slot, lease in leases().items():
-        if same_path(lease["tree"], tree) and lease_live(lease) and slot in config()["slots"]:
+        if same_path(lease["tree"], tree) and hold_live(lease) and slot in config()["slots"]:
             return slot
     return None
 
 
 def touch_lease(slot, tree):
     l = leases()
-    l[slot] = {"tree": str(tree), "at": time.time()}
+    old = l.get(slot)
+    l[slot] = {"kind": "hold", "tree": str(tree), "at": time.time()}
+    if job_live(old):
+        l[slot].update({k: old[k] for k in JOB_KEYS})
     save_leases(l)
+
+
+def holder(lease):
+    name = Path(lease["tree"]).name
+    return f"{name}'s job ({lease['what']})" if job_live(lease) else name
 
 
 def stage_served(cfg, slot):
@@ -1501,7 +1720,7 @@ def claim(tree, want=None):
             pick_slot(cfg, want)
             lease = leases().get(want)
             if lease and lease_live(lease) and not same_path(lease["tree"], tree):
-                die(f"{want} is held by {Path(lease['tree']).name}. Never take another session's Studio; "
+                die(f"{want} is held by {holder(lease)}. Never take another session's Studio; "
                     "run `flow doctor` without a slot to get a free one.", 2)
             if have:
                 release(have)
@@ -1525,8 +1744,12 @@ def claim(tree, want=None):
 
 
 def release(slot):
+    """End the hold on a slot. A job running there keeps the slot until it ends."""
     l = leases()
-    l.pop(slot, None)
+    if job_live(l.get(slot)):
+        l[slot]["kind"] = "job"
+    else:
+        l.pop(slot, None)
     save_leases(l)
 
 
@@ -1537,8 +1760,8 @@ def cmd_release(a):
         config()  # slot names for the output
         with lease_lock():
             l = leases()
-            gone = [s for s, lease in l.items()
-                    if not Path(lease["tree"]).exists() or time.time() - lease["at"] > a.older_than * 3600]
+            gone = [s for s, lease in l.items() if not job_live(lease)
+                    and (not Path(lease["tree"]).exists() or time.time() - lease["at"] > a.older_than * 3600)]
             for s in gone:
                 l.pop(s)
             save_leases(l)
@@ -1572,20 +1795,19 @@ def cmd_status(a):
                          "running": running, "studioConnected": bool(n),
                          "stage": info["worktree"] if running else None, "crashed": not running and crashed(slot),
                          "heldBy": Path(lease["tree"]).name if live else None,
+                         "job": lease["what"] if job_live(lease) else None,
                          "idleMinutes": round((time.time() - lease["at"]) / 60) if live else None})
         sys.stdout.write(json.dumps({"mainPort": main_port(), "default": cfg["default"], "slots": rows}) + "\n")
         return
     if not cfg["slots"]:
         print("no slots on this machine yet: flow slot <name> <placeId>")
-    idle = []
     for slot in cfg["slots"]:
         sinfo, info, running, n = slot_report(cfg, slot)
         lease = ls.get(slot)
         held = ", free"
         if lease and lease_live(lease):
-            held = f", held by {Path(lease['tree']).name} (last push {ago(lease['at'])})"
-            if time.time() - lease["at"] > STALE_HOURS * 3600:
-                idle.append(slot)
+            held = (f", held by {holder(lease)}, started {ago(lease['at'])}" if job_live(lease) else
+                    f", held by {holder(lease)} (last push or job {ago(lease['at'])})")
         head = f"{slot} {sinfo['label']} port {sinfo['port']} place {sinfo['placeId']}"
         if running:
             conn = "Studio connected" if n else "NO Studio connected"
@@ -1612,8 +1834,10 @@ def cmd_status(a):
     clash = [slot for slot, s in cfg["slots"].items() if s["port"] in reserved]
     if clash:
         print(f"WARNING: {', '.join(clash)} use a port in reservedPorts ({project_file().name}); renumber with `flow ports`")
-    if idle:
-        print(f"note: {', '.join(idle)} saw no push for over {STALE_HOURS}h; `flow release --stale` frees them")
+    with lease_lock():
+        queued = waiting()
+    for i, e in enumerate(queued, 1):
+        print(f"queue {i}: {e['what']} from {Path(e['tree']).name}" + (f", wants {e['slot']}" if e["slot"] else ""))
     for p in plugin_problems():
         print(p)
     print("(connected = an open TCP connection to the port; heuristic)")
@@ -1799,9 +2023,8 @@ def cmd_doctor(a):
     for p in plugin_problems():
         print(p)
     if sid:
-        print(f"use studio_id {sid} for every Studio call this session, never another Studio. If your roblox-studio "
-              "MCP doesn't list it, tell the user now.")
-    print("when the session's work is done: `flow release`")
+        print(f"use studio_id {sid} for every Studio call this session, never another Studio")
+    print(f"this hold ends after {HOLD_MINUTES} min without a push or a job; done earlier: `flow release`")
     if not ok:
         sys.exit(1)
 
@@ -2303,8 +2526,8 @@ def restart_slot(slot, sinfo, dst, main, was_connected, why):
     return False
 
 
-def cmd_push(a):
-    heal()
+def synced_source():
+    """The worktree a push or job takes its code from, rebased onto local main first."""
     src = toplevel()
     main = main_checkout()
     if not same_path(src, main) and not is_stage(src):
@@ -2314,11 +2537,27 @@ def cmd_push(a):
                 "(`git rebase main`, fix conflicts, `git rebase --continue`), then push again.", 2)
         if "rebased" in msg:
             print(msg)
+    return src
+
+
+def cmd_push(a):
+    heal()
+    src = synced_source()
     slot, new = claim(src, one_slot(a))
     cfg = config()
     sinfo = cfg["slots"][slot]
     if new:
         print(f"claimed {slot} ({sinfo['label']}, place {sinfo['placeId']})")
+    lease = leases().get(slot)
+    if job_live(lease):
+        die(f"a job ({lease['what']}) is running this worktree's code on {slot}: pushing would change it under the "
+            "job. Push again when it ends.", 3)
+    report_stamp(slot, sinfo, push_files(src, slot, sinfo))
+
+
+def push_files(src, slot, sinfo):
+    """Mirror src onto the slot's stage and stamp it. Returns the stamp."""
+    main = main_checkout()
     dst = served_tree(slot)
     if not dst:
         crash = f" (its Rojo crashed:\n{log_tail(slot)}\n)" if crashed(slot) else ""
@@ -2360,8 +2599,7 @@ def cmd_push(a):
             restart = f"WARNING: {slot}'s Rojo stopped during the push" + (f":\n{tail}" if tail else "")
     if restart:
         restart_slot(slot, sinfo, dst, main, was_connected, restart)
-    value = write_stamp(dst, src)
-    report_stamp(slot, sinfo, value)
+    return write_stamp(dst, src)
 
 
 def cmd_stamp(a):
@@ -2423,6 +2661,23 @@ def cmd_verify(a):
         die(f"flow couldn't read the stamp from Studio: {detail}", 6)
 
 
+def stamp_base(src):
+    head = run(["git", "rev-parse", "--short", "HEAD"], cwd=src).stdout.strip()
+    dirty = [l for l in run(["git", "status", "--porcelain"], cwd=src).stdout.splitlines()
+             if l[3:].strip('"') != stamp_path() and l[3:] != ".claude/"]
+    return f"{src.name}@{head}{'+dirty' if dirty else ''}"
+
+
+def stage_stamp(src, dst):
+    """The stage's stamp when it already has src's exact code (same commit, nothing uncommitted), else None."""
+    path = dst / stamp_path()
+    base = stamp_base(src)
+    if base.endswith("+dirty") or not path.exists():
+        return None
+    value = path.read_text(encoding="utf-8").strip()
+    return value if value.startswith(base + ":") else None
+
+
 def write_stamp(root, src):
     common = Path(run(["git", "rev-parse", "--git-common-dir"], cwd=root).stdout.strip())
     if not common.is_absolute():
@@ -2432,14 +2687,422 @@ def write_stamp(root, src):
     cur = excl.read_text(encoding="utf-8") if excl.exists() else ""
     if stamp_path() not in cur:
         excl.write_text(cur.rstrip("\n") + f"\n{stamp_path()}\n", encoding="utf-8")
-    head = run(["git", "rev-parse", "--short", "HEAD"], cwd=src).stdout.strip()
-    dirty = [l for l in run(["git", "status", "--porcelain"], cwd=src).stdout.splitlines()
-             if l[3:].strip('"') != stamp_path() and l[3:] != ".claude/"]
-    value = f"{src.name}@{head}{'+dirty' if dirty else ''}:{os.urandom(3).hex()}"
+    value = f"{stamp_base(src)}:{os.urandom(3).hex()}"
     (root / stamp_path()).parent.mkdir(parents=True, exist_ok=True)
     (root / stamp_path()).write_text(value, encoding="utf-8")
     print(value)
     return value
+
+
+# ---------------------------------------------------------------- jobs: one command takes a slot and gives it back
+
+class LuauError(Exception):
+    """The Luau code itself failed."""
+
+
+def waiting():
+    """The queue in order of arrival, without entries whose process is gone. Call it under lease_lock."""
+    out = []
+    for path in sorted(QUEUE.glob("*.json")) if QUEUE.exists() else []:
+        e = load_json(path, None)
+        if e and owner_alive(e):
+            out.append(e)
+        else:
+            path.unlink(missing_ok=True)
+    return out
+
+
+def assign(entries, slots, ls):
+    """{entry id: slot} for the waiting jobs, first come first served: a later job gets a slot only when the jobs
+    before it can't use it or have another. slots: the served, connected ones in order of preference."""
+    out, taken = {}, set()
+    for e in entries:
+        def rank(slot):
+            lease = ls.get(slot)
+            if slot in taken or (e["slot"] and slot != e["slot"]) or job_live(lease):
+                return None
+            if hold_live(lease):
+                return 0 if same_path(lease["tree"], e["tree"]) else None
+            return 1
+
+        free = [s for s in slots if rank(s) is not None]
+        if free:
+            out[e["id"]] = min(free, key=rank)
+            taken.add(out[e["id"]])
+    return out
+
+
+def ready_slots():
+    """Slots whose stage is served with Studio connected, the default one first."""
+    cfg = config()
+    ok = []
+    for slot in cfg["slots"]:
+        served, n = stage_served(cfg, slot)
+        if served and n:
+            ok.append(slot)
+    return sorted(ok, key=lambda s: s != cfg["default"])
+
+
+def acquire(what, tree, want=None, wait=True):
+    """Take a slot for one job, queueing when none is free. Returns (slot, job id)."""
+    if want:
+        pick_slot(config(), want)
+    pid = os.getpid()
+    me = {"id": os.urandom(4).hex(), "what": what, "tree": str(tree), "slot": want, "pid": pid,
+          "started": proc_start(pid), "at": time.time()}
+    path = QUEUE / f"{time.time_ns():020d}-{pid}.json"
+    seen, shown = 0, None
+    try:
+        write_json(path, me)
+        while True:
+            ready = ready_slots()
+            with lease_lock():
+                entries = waiting()
+                l = leases()
+                slot = assign(entries, ready, l).get(me["id"])
+                if slot:
+                    own = hold_live(l.get(slot))
+                    l[slot] = {"kind": "hold" if own else "job", "tree": str(tree), "at": time.time(),
+                               "job": me["id"], "what": what, "pid": pid, "started": me["started"]}
+                    save_leases(l)
+                    return slot, me["id"]
+            if ready and (not want or want in ready):
+                seen = time.time()
+            elif time.time() - seen > 60:  # at once when none ever was; a slot whose rojo restarts comes back
+                die(f"no Studio to run this in: {want + ' is not' if want else 'no slot is'} served with Studio "
+                    "connected (`flow status`). Ask the user to run `flow up` and open the place.", 4)
+            if not wait:
+                die("every usable slot is busy (`flow status`)", 3)
+            pos = next((i for i, e in enumerate(entries, 1) if e["id"] == me["id"]), 1)
+            if pos != shown:
+                print(f"waiting for a slot: number {pos} in the queue")
+                shown = pos
+            time.sleep(1)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def finish(slot, job):
+    """Give a job's slot back; a session's own hold stays, counted from now."""
+    with lease_lock():
+        l = leases()
+        lease = l.get(slot)
+        if not lease or lease.get("job") != job:
+            return
+        if lease.get("kind") == "hold":
+            for k in JOB_KEYS:
+                lease.pop(k, None)
+            lease["at"] = time.time()
+        else:
+            l.pop(slot)
+        save_leases(l)
+
+
+@contextlib.contextmanager
+def studio_job(what, tree, want=None, wait=True):
+    slot, job = acquire(what, tree, want, wait)
+    try:
+        yield slot, job
+    finally:
+        finish(slot, job)
+
+
+BUSY_WAIT = float(os.environ.get("FLOW_BUSY_WAIT") or 60)  # seconds a job waits for a busy Studio
+PLAY_WAIT = 60  # seconds play may take to start or stop
+CHECK_WAIT = 15  # seconds the state may take to show a call whose reply was lost
+
+
+def wait_until(mcp, sid, ready, limit, what):
+    """Ask for the Studio state until ready(mode, datamodels), with growing pauses. Returns the mode."""
+    end, pause = time.time() + limit, 0.3
+    last = "no answer yet"
+    with busy(what):
+        while True:
+            try:
+                mode, dms = mcp.mode(sid)
+                if ready(mode, dms):
+                    return mode
+                last = f"it is in {mode} mode"
+            except StudioError as e:
+                if e.kind == "refused":
+                    raise
+                last = str(e)
+            if time.time() > end:
+                raise StudioError(f"{what}: not after {limit:g}s ({last})", "busy")
+            time.sleep(pause)
+            pause = min(pause * 1.5, 5)
+
+
+def set_play(mcp, sid, on):
+    """Start or stop play. A lost reply is checked against the state, never repeated blind."""
+    def done(mode, dms):
+        return {"Server", "Client"} <= dms if on else mode == "Edit"
+
+    what = "Starting play" if on else "Stopping play"
+    for attempt in (1, 2):
+        try:
+            mcp.tool("start_stop_play", {"studio_id": sid, "is_start": on}, PLAY_WAIT)
+        except StudioError as e:
+            if e.kind not in ("lost", "busy"):
+                raise
+            studio_log(f"{what}: {e}; checking the state")
+            try:
+                wait_until(mcp, sid, done, CHECK_WAIT, what)
+                return
+            except StudioError as again:
+                if attempt == 2 or again.kind == "refused":
+                    raise
+                continue
+        wait_until(mcp, sid, done, PLAY_WAIT, what)
+        return
+
+
+PLAY_MARK = "FlowPlay"  # workspace attribute of a play session flow started: the job's id
+
+
+def start_play(mcp, sid, slot, job):
+    pid = os.getpid()
+    with lease_lock():
+        rec = load_json(PLAY, {})
+        rec[slot] = {"job": job, "pid": pid, "started": proc_start(pid)}
+        write_json(PLAY, rec)
+    set_play(mcp, sid, True)
+    mcp.luau(sid, f'workspace:SetAttribute("{PLAY_MARK}", "{job}")', "Server", read_only=True)  # safe to repeat
+
+
+def forget_play(slot):
+    with lease_lock():
+        rec = load_json(PLAY, {})
+        if rec.pop(slot, None):
+            write_json(PLAY, rec)
+
+
+def stop_play(mcp, sid, slot):
+    if mcp.mode(sid)[0] != "Edit":
+        set_play(mcp, sid, False)
+    forget_play(slot)
+
+
+def stop_leftover_play(mcp, sid, slot):
+    """Stop play a job left running when it died. Play that flow didn't start is never touched: the user, or a
+    session through its own MCP, is in there."""
+    rec = load_json(PLAY, {}).get(slot)
+    if not rec or owner_alive(rec):
+        return
+    _, dms = mcp.mode(sid)
+    if "Server" in dms:
+        mark = mcp.luau(sid, f'return "mark=" .. tostring(workspace:GetAttribute("{PLAY_MARK}"))', "Server",
+                        read_only=True)
+        if f"mark={rec['job']}" in mark:
+            studio_log(f"{slot}: stopping play left by job {rec['job']}")
+            set_play(mcp, sid, False)
+    forget_play(slot)
+
+
+# The code runs in its own thread and leaves its result in a StringValue named after the job, so no single reply
+# matters: a lost one is read again. A second start finds the StringValue and does nothing. The user's code starts
+# on line 1, so line numbers in errors are right.
+RUN_HEAD = ('local T, N = game:GetService("TestService"), "%(name)s" '
+            'if T:FindFirstChild(N) then return "flowjob started" end '
+            'local V = Instance.new("StringValue") V.Name = N V.Archivable = false V.Parent = T '
+            'task.spawn(function() local R = table.pack(pcall(function() ')
+RUN_TAIL = '''
+end))
+local H, out = game:GetService("HttpService"), {}
+for i = 2, R.n do
+	local x = R[i]
+	local ok, text = false, nil
+	if typeof(x) == "table" then ok, text = pcall(H.JSONEncode, H, x) end
+	out[i - 1] = if ok then text else tostring(x)
+end
+V.Value = string.sub(table.concat(out, "\\t"), 1, 190000)
+V:SetAttribute("ok", R[1])
+V:SetAttribute("done", true)
+end)
+return "flowjob started"'''
+RUN_READ = ('local V = game:GetService("TestService"):FindFirstChild("%(name)s") if not V then return "<<flowjob|none|" end '
+            'return "<<flowjob|" .. (if not V:GetAttribute("done") then "run" elseif V:GetAttribute("ok") then "ok" '
+            'else "err") .. "|" .. V.Value .. "|flowjob>>"')
+
+
+def parse_error(code):
+    """Why code doesn't compile. Studio only says that it doesn't; stylua, when the project has it, knows where."""
+    msg = "the code doesn't compile"
+    if shutil.which("stylua"):
+        p = subprocess.run(["stylua", "--check", "-"], input=code, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", creationflags=NO_WINDOW)
+        text = re.sub(r"\x1b\[[0-9;]*m", "", p.stderr).strip()
+        if "pars" in text.lower():
+            msg += ":\n" + text[:1000]
+    return msg
+
+
+def run_luau(mcp, sid, code, dm="Edit", timeout=120):
+    """Run code in a datamodel and return what it returned, as text. Raises LuauError when the code fails."""
+    name = {"name": f"FlowJob_{os.urandom(6).hex()}"}
+
+    def look():
+        out = mcp.luau(sid, RUN_READ % name, dm, read_only=True)
+        m = re.search(r"<<flowjob\|(\w+)\|(.*)", out, re.S)
+        if not m:
+            raise StudioError(f"unexpected answer from Studio: {out.strip()[:200]}", "lost")
+        return m.group(1), m.group(2).rsplit("|flowjob>>", 1)[0]
+
+    for attempt in (1, 2):
+        try:
+            out = mcp.luau(sid, RUN_HEAD % name + code + RUN_TAIL, dm)
+            if "flowjob started" not in out:  # it didn't compile
+                raise LuauError(out.strip()[:2000])
+            break
+        except StudioError as e:
+            if "failed to parse command code" in str(e).lower():
+                raise LuauError(parse_error(code))
+            if e.kind == "refused":
+                raise LuauError(str(e))
+            if e.kind != "lost" or attempt == 2:
+                raise
+            if look()[0] != "none":
+                break
+    end, quiet, pause = time.time() + timeout, time.time() + 30, 0.1
+    while True:
+        try:
+            found, value = look()
+            quiet = time.time() + 30
+            if found == "none":
+                raise LuauError("the code's thread is gone: play ended or the place closed while it ran")
+            if found != "run":
+                break
+        except StudioError as e:
+            if e.kind == "refused" or time.time() > quiet:
+                raise
+        if time.time() > end:
+            raise StudioError(f"the code still runs after {timeout:g}s (it goes on in Studio)", "busy")
+        time.sleep(pause)
+        pause = min(pause * 1.5, 1)
+    clean = f'local V = game:GetService("TestService"):FindFirstChild("{name["name"]}") if V then V:Destroy() end'
+    try:
+        mcp.luau(sid, clean, dm, read_only=True)  # safe to repeat
+    except StudioError as e:
+        studio_log(f"left {name['name']} in {dm}: {e}")
+    if found == "err":
+        raise LuauError(value)
+    return value
+
+
+EXIT = {"unreachable": 4, "lost": 4, "refused": 4, "busy": 3}
+
+
+@contextlib.contextmanager
+def job_studio(what, a):
+    """Everything a Studio job needs: yields (mcp, sid, slot, job, in_play) with this worktree's code in that
+    Studio. Edit mode: pushed when the stage doesn't have it yet. In play (only in the session's own held slot):
+    refused unless the running code is this worktree's."""
+    heal()
+    src = synced_source()
+    if is_stage(src):
+        die("run this in your session's own worktree, not a stage", 2)
+    with studio_job(what, src, a.slot, not a.no_wait) as (slot, job):
+        sinfo = config()["slots"][slot]
+        held = leases().get(slot, {}).get("kind") == "hold"
+        try:
+            with StudioMCP() as mcp:
+                ids = mcp.studios_for(sinfo["placeId"])
+                if not ids:
+                    raise StudioError(f"no open Studio has {sinfo['label']} (or Studio's MCP server is off)", "unreachable")
+                sid = ids[0]
+                stop_leftover_play(mcp, sid, slot)
+                mode = wait_until(mcp, sid, lambda m, d: m == "Edit" or held, BUSY_WAIT,
+                                  f"Waiting for {sinfo['label']} to leave play (flow didn't start it)")
+                dst = served_tree(slot)
+                value = stage_stamp(src, dst) if dst else None
+                if mode == "Edit":
+                    if not value:
+                        value = push_files(src, slot, sinfo)
+                    status, _, detail = stamp_check(sinfo["placeId"], value)
+                    if status == "stale":
+                        die(f"Studio ({sinfo['label']}) has stamp {detail!r}, not {value}: Rojo isn't syncing. "
+                            "Test nothing.", 5)
+                    if status != "synced":
+                        raise StudioError(f"can't read the stamp: {detail}", "unreachable")
+                else:
+                    have = mcp.luau(sid, f'{stamp_lookup()} return "{STAMP_TAG}" .. tostring(v and v.Value)', "Server",
+                                    read_only=True)
+                    if not value or f"{STAMP_TAG}{value}" not in have:
+                        die(f"{sinfo['label']} is in play with other code than this worktree's: stop play, then run "
+                            "this again.", 5)
+                yield mcp, sid, slot, job, mode != "Edit"
+        except StudioError as e:
+            studio_log(f"{what} on {slot}: {e}")
+            die(f"{slot}: {e}", EXIT[e.kind])
+
+
+def cmd_luau(a):
+    if bool(a.file) == bool(a.code):
+        die("give a Luau file or -e <code>")
+    if a.file and not Path(a.file).is_file():
+        die(f"no file {a.file}")
+    code = a.code or read_raw(a.file)
+    dm = a.dm or ("Server" if a.play else "Edit")
+    if a.play and dm == "Edit":
+        die("--play runs in Server or Client")
+    start = time.time()
+    with job_studio("flow luau", a) as (mcp, sid, slot, job, in_play):
+        if dm == "Edit" and in_play:
+            die(f"{slot} is in play, which has no Edit datamodel: stop play first", 3)
+        started = dm != "Edit" and not in_play
+        if started and not a.play:
+            die(f"{slot} isn't in play: add --play", 2)
+        result = error = None
+        try:
+            if started:
+                start_play(mcp, sid, slot, job)
+            result = run_luau(mcp, sid, code, dm, a.timeout)
+        except LuauError as e:
+            error = str(e)
+        finally:
+            if started:
+                stop_play(mcp, sid, slot)
+    if a.json:
+        sys.stdout.write(json.dumps({"ok": error is None, "result": result, "error": error, "slot": slot, "dm": dm,
+                                     "job": job, "seconds": round(time.time() - start, 1)}) + "\n")
+    elif error is None:
+        flowui.builtins.print(result)
+    if error is not None:
+        die(f"Luau error ({slot}, {dm}): {error}", 1)
+
+
+def cmd_studio(a):
+    """Which Studios flow can reach, and through which exe. Reads only, takes no slot."""
+    cfg = config()
+    want = one_slot(a)
+    if want:
+        pick_slot(cfg, want)
+    rows, exe, why = [], None, None
+    try:
+        with StudioMCP() as mcp:
+            exe = mcp.path
+            studios = mcp.studios()
+            for slot in [want] if want else cfg["slots"]:
+                place = cfg["slots"][slot]["placeId"]
+                sid = next((s["id"] for s in studios if int(s.get("placeId") or 0) == place), None)
+                mode, err = None, None if sid else "no open Studio has this place (or its MCP server is off)"
+                if sid:
+                    try:
+                        mode = mcp.mode(sid)[0]
+                    except StudioError as e:
+                        err = str(e)
+                rows.append({"slot": slot, "placeId": place, "studioId": sid, "mode": mode, "error": err})
+    except (StudioError, OSError, ValueError) as e:
+        why = str(e)
+    if a.json:
+        sys.stdout.write(json.dumps({"exe": exe, "error": why, "slots": rows}) + "\n")
+    else:
+        print(f"Studio MCP: {exe}" if exe else f"Studio MCP: {why}")
+        for r in rows:
+            print(f"{r['slot']}: " + (f"reachable, {r['mode']} mode, studio_id {r['studioId']}" if not r["error"]
+                                      else f"not reachable: {r['error']}"))
+    if why or not any(not r["error"] for r in rows) or (want and rows[0]["error"]):
+        sys.exit(4)
 
 
 # ---------------------------------------------------------------- check
@@ -2785,7 +3448,7 @@ def project_commands():
 
 # commands that run or look at Rojo servers (Windows only for now) and need the repo's slot state
 SERVER_CMDS = {"up", "down", "restart", "update", "status", "doctor", "where", "wait", "push", "stamp", "release",
-               "ports", "slot", "register", "prune", "verify", "open", "log", "port"}
+               "ports", "slot", "register", "prune", "verify", "open", "log", "port", "luau", "studio"}
 # commands after which this machine's old slots are saved in flow.json (never from an agent)
 ADOPT_CMDS = {"up", "slot", "status", "ports", "register", "restart", "update", "down", "open"}
 
@@ -2798,6 +3461,11 @@ def main():
     def slot_option(s, text="this slot"):
         s.add_argument("slot_pos", nargs="?", metavar="slot", help=text)
         s.add_argument("--slot", help=argparse.SUPPRESS)  # flow <= 1.1 spelling
+
+    def job_options(s):
+        s.add_argument("--slot", help="only this slot (default: any free connected one)")
+        s.add_argument("--no-wait", action="store_true", help="exit 3 instead of queueing when no slot is free")
+        s.add_argument("--json", action="store_true", help="machine-readable")
 
     s = sub.add_parser("up", help="serve slots' stages (the default slot when none is given)")
     s.add_argument("slots", nargs="*", help="slot names")
@@ -2890,6 +3558,19 @@ def main():
     s.set_defaults(fn=cmd_push)
     s = sub.add_parser("stamp", help="write a fresh FlowStamp so Studio's synced copy can be verified")
     s.set_defaults(fn=cmd_stamp)
+    s = sub.add_parser("luau", help="run Luau in a slot's Studio with this worktree's code, print what it returns")
+    s.add_argument("file", nargs="?", help="a Luau file")
+    s.add_argument("-e", "--code", help="Luau code instead of a file")
+    s.add_argument("--dm", choices=["Edit", "Server", "Client"], help="datamodel (default Edit; Server with --play)")
+    s.add_argument("--play", action="store_true", help="start play first if needed, and stop it again after")
+    s.add_argument("--timeout", type=float, default=120, help="seconds the code may run (default 120)")
+    job_options(s)
+    s.set_defaults(fn=cmd_luau)
+    s = sub.add_parser("studio", help="`flow studio check`: which Studios flow can reach, and how")
+    s.add_argument("action", choices=["check"])
+    slot_option(s)
+    s.add_argument("--json", action="store_true", help="machine-readable")
+    s.set_defaults(fn=cmd_studio)
     s = sub.add_parser("check")
     s.add_argument("files", nargs="*")
     s.add_argument("--base")
