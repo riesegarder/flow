@@ -75,6 +75,17 @@ class World:
         data[f"id-{slot}"].update(change)
         return self.studios(data)[f"id-{slot}"] if change else data[f"id-{slot}"]
 
+    def close(self, slot):
+        """The slot's place is closed in Studio and nothing serves it."""
+        data = self.studios()
+        (self.drive / f"closed-{slot}.json").write_text(json.dumps(data.pop(f"id-{slot}")))
+        self.studios(data)
+        (self.drive / f"connected-{slot}").unlink(missing_ok=True)
+
+    def drove(self, what):
+        path = self.drive / what
+        return path.read_text().splitlines() if path.exists() else []
+
     def fail(self, **plan):
         (self.fake / "fail.json").write_text(json.dumps(plan))
 
@@ -88,7 +99,7 @@ class World:
         home = self.root / "home"
         home.mkdir(exist_ok=True)
         env.update(FAKE_DIR=str(self.fake), DRIVE_DIR=str(self.drive), FLOW_STUDIO_MCP=self.exes, FLOW_NO_SPINNER="1",
-                   FLOW_NO_UPDATE_CHECK="1", FLOW_BUSY_WAIT="1", CLAUDECODE="1", USERPROFILE=str(home), HOME=str(home),
+                   FLOW_NO_UPDATE_CHECK="1", FLOW_BUSY_WAIT="1", FLOW_GIVE_UP_AFTER="3", CLAUDECODE="1", USERPROFILE=str(home), HOME=str(home),
                    LOCALAPPDATA=str(home), GIT_CONFIG_GLOBAL=os.devnull, PYTHONIOENCODING="utf-8",
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
         env.update(more)
@@ -101,7 +112,7 @@ class World:
         self.procs.append(p)
         return p
 
-    def flow(self, tree, *args, timeout=60, **env):
+    def flow(self, tree, *args, timeout=240, **env):
         p = self.start(tree, *args, **env)
         out, err = p.communicate(timeout=timeout)
         return p.returncode, out, err
@@ -122,7 +133,7 @@ class World:
         path = self.main / ".git" / "flow" / "studio.log"
         return path.read_text() if path.exists() else ""
 
-    def until(self, check, timeout=60):
+    def until(self, check, timeout=240):
         end = time.time() + timeout
         while time.time() < end:
             try:

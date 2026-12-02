@@ -5,6 +5,7 @@ used once ("always:<how>" stays). How:
   hang   do the work, never answer                          crash  exit before doing the work
   busy / error   answer an error
 For "initialize": hang, crash."""
+import base64
 import json
 import os
 import re
@@ -182,6 +183,15 @@ def call(name, args):
         studio["plays"] = studio.get("plays", 0) + (1 if args["is_start"] else 0)
         studio["mark"] = studio["devtest"] = studio["result"] = None
         out = "ok"
+    elif name == "screen_capture":
+        return [{"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(b"jpeg").decode()}]
+    elif name == "video_capture":
+        if args["is_start"]:
+            return "recording"
+        video = DIR / "made" / "video.mp4"
+        video.parent.mkdir(exist_ok=True)
+        video.write_bytes(b"mp4")
+        return json.dumps({"artifacts": {"video": str(video), "manifest": str(DIR / "made" / "m.json")}})
     else:
         out = luau(studio, args["code"], args["datamodel_type"])
     write("studio.json", data)
@@ -219,7 +229,7 @@ def handle(msg):
         return unreachable
     if how == "hang":
         return None
-    return {"content": [{"type": "text", "text": text}], "isError": bad}
+    return {"content": text if isinstance(text, list) else [{"type": "text", "text": text}], "isError": bad}
 
 
 def answer(msg):

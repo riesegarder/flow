@@ -65,6 +65,7 @@ Optional, in the project root. Everything has a default; give only what differs.
 - `generated`: paths `flow check` refuses edits to.
 - `builtin`: the built-in Luau checks, each `"error"`, `"warn"` or `"off"`. `output` = print/warn without a `prefixedlogger`, `unused` = locals never used, `const` = `local` never reassigned, `server-only` = server APIs in `/Shared/` without an `IsServer` guard.
 - `ignore`: globs the built-in checks and the type check skip (default `.lune/**`: Lune scripts aren't Roblox code). Project rules and StyLua still run on them.
+- `devtest.timeout`: seconds a DevTest run may go without progress (default 300). `land.checks`: commands `flow land` runs on the rebased worktree, e.g. `["lune run check", "flow check --base main"]`.
 - `reservedPorts`: ports the project's other tools listen on (a test listener, say); no slot ever gets one, and `flow status` warns when a slot has one (`flow ports` moves it).
 - `rules`: the project's own non-negotiables, regex on added lines. Line rule: `id, severity (error|warn|off), pattern, message, paths?, except?, unless?, unlessPrev?` (`unless` skips the line when it matches, `unlessPrev` when the line before it matches). `multiline: true` runs `pattern` over the whole file and flags a match within 2 lines of an added line. File rule: `mustMatch` instead of `pattern` (the whole file must match when it changed). `paths`/`except` are globs, `**` crosses folders.
 - `checks`: the project's own check scripts for what a regex can't do, `[{ "id": "movesets", "run": ["lune", "run", "tools/checks/movesets", "--"] }]`. flow appends the path of a JSON file `{ base, files: { path: [added line numbers] } }`; the script prints findings as `ERROR path:line [rule] message` or `WARN ...` and exits 0, or 1 when it found errors.
@@ -126,14 +127,38 @@ flow luau <file | -e code> [--dm Edit|Server|Client] [--play] [--timeout 120] [-
                                        already has this exact commit. --play starts play first and stops it after. Exit 1
                                        the code failed, 3 no slot, Studio busy or timed out, 4 no Studio reachable,
                                        5 stale stamp
-flow test <target ...> [--repeat N] [--keep-play] [--timeout 900] [--slot s] [--no-wait] [--json]
+flow test <target ...> [--repeat N] [--keep-play] [--timeout 300] [--slot s] [--no-wait] [--json]
                                        (sessions) run DevTest specs (`Spec`, `"Spec.case name"` or `all`) in a slot's Studio
                                        with this worktree's code: takes a slot and pushes like `flow luau`, plays, runs, prints
                                        the failures and the console's errors and warnings outside [DevTest], stops play.
                                        --repeat runs the targets N times in one play and counts each case's passes;
-                                       --keep-play leaves play on and holds the slot. Everything goes to
+                                       --keep-play leaves play on and holds the slot. --timeout: seconds without progress.
+                                       Cases in docs/devtest-quarantine.json ({"Spec.case": {owner, date, reason}}) are
+                                       reported apart and don't fail the run. Everything goes to
                                        `.git/flow/results/<job>.json`. Exit 1 a case failed (or the game didn't start), the
                                        others as `flow luau`
+flow shot <name> [--setup f] [--seconds N]
+flow clip <name> [--setup f] [--with Spec.case] [--seconds 10]
+                                       (sessions) play with this worktree's code, run the setup on the Client (camera,
+                                       overlay), save a screenshot (.jpg) or a video (.mp4; while a DevTest target runs, or
+                                       for some seconds) in `clips/` next to the main checkout, print the path
+flow console [slot] [--errors] [--json]
+                                       errors and warnings of a slot that is in play; takes no slot
+flow land [--spec S ...] [--keep-open] [--no-studio]
+                                       (sessions) land this branch on main, one landing at a time: local main to origin/main,
+                                       rebase (Blink output is made again, never merged), flow.json land.checks, the lane's
+                                       DevTest specs, fast-forward main, push. Exit 1 a check or spec failed, 2 conflicts or
+                                       uncommitted files (nothing changed)
+flow health [--watch]                  DevTest `all` on main in its own worktree; remembers what is newly failing and since
+                                       which commit. --watch: after every landing, returns when something new fails
+flow run start <file> | list | close <run>
+flow lane start <run> <lane> | note "..." | report ok|needs_human|failed --summary "..." | stop | block | retry | show
+flow gate [--wait] [--land]            parallel runs (below)
+flow board [--wait-event] [--json], flow why [run lane], flow report <run> [--out f]
+flow resume [--run r]                  after a restart of the PC, the app or a session: removes locks a crash left, brings
+                                       slots back (when allowed), prints the lane's card, or where every lane is and what next
+flow allow up --said "..." [--max 2] [--hours 12] [--slots s ...] | --off
+                                       the user's words that sessions may bring slots up; without them only the user does
 flow studio check [slot] [--json]      which slots' Studios flow can reach, their mode and the exe it uses; reads only,
                                        exit 4 when none (or that slot) is reachable
 flow verify [slot] [--timeout 20]      (sessions) read the last push's stamp back from Studio: exit 0 synced, 5 Studio has
@@ -148,7 +173,7 @@ flow restart [slot ...] [--all]        restart the running servers (or the named
 flow update [--all]                    fast-forward local main to origin/main, then restart the running servers;
                                        stops nothing if main can't fast-forward (diverged, dirty, off main)
                                        (up, down, restart, update, slot, ports, register, open, pin are yours only: they refuse
-                                       inside agent shells)
+                                       inside agent shells; up and open work there under `flow allow up`)
 flow prune [--yes] [--branches] [--dirty] [--keep n ...] [--older-than 3]
                                        list stale worktrees (dry run), --yes removes them (yours only).
                                        Never loses work: served + recently active ones are kept, dirty ones are
@@ -172,6 +197,35 @@ flow check [files] [--base REF]        setup, then stylua --check (respecting .s
 A server is "running" when a rojo listens on its slot's port, whatever pid was recorded. Slot leases are taken under a lock, so sessions starting at the same moment never get the same slot. `doctor` and `push` take a hold (for a session's interactive work); jobs like `flow luau` take a slot for as long as they run, and a job whose process died holds nothing. Waiting jobs are served in order of arrival.
 
 **Reaching Studio.** flow tries the last `StudioMCP.exe` that worked, the running Studio's own, then every other installed one. A call that hangs or loses its reply ("Target is not reachable") gets a fresh exe; reads are repeated once, writes only after flow looked and saw they didn't happen. Luau jobs leave their result in a StringValue in TestService, so a lost reply never runs code twice. A busy Studio is waited for. Play left by a job that died is stopped; play flow didn't start is never touched. What flow worked around is in `.git/flow/studio.log`.
+
+A slot no job gets into is left alone for 1, 2, 5, then 10 minutes and the job goes to another one. When nothing works for 5 minutes the user gets one notification, and one when a job gets through again; a job gives up after 15.
+
+**Bringing slots up.** Only the user runs `flow up`, unless they told a session otherwise and it recorded their words with `flow allow up`. Then sessions may bring up at most `--max` slots at once, never one that runs or is in use, and jobs and `flow resume` bring back the slots that went down (a restart of the PC, a crash of Studio), each at most 3 times an hour. A place is opened only when flow can see that no Studio has it. `flow down` stays the user's.
+
+## Runs
+
+A run is a set of lanes, one session and worktree each. Its file:
+
+```json
+{
+  "run": "p05",
+  "plan": "docs/plans/p05.md",
+  "decisions": "docs/decisions/p05/",
+  "lanes": {
+    "keeper": { "keepOpen": true, "brief": "docs/plans/p05/keeper.md" },
+    "guns": { "brief": "docs/plans/p05/guns.md", "specs": ["Gun"], "accept": ["three zombies in a line take falling damage"] },
+    "boss": { "after": ["guns"], "specs": ["Boss"] },
+    "review": { "after": ["*"], "orAt": "05:30", "orQuiet": "2h" }
+  }
+}
+```
+
+- `after`: the lane starts only when these landed or stopped (`"*"`: every lane that ends; `orAt` and `orQuiet` open it anyway). `landAfter`: it may code but lands after them. `specs` run again when it lands. `accept`, `brief`, `tasks`, `notes` are shown to its session. `keepOpen`: it goes on after a landing (a main keeper). `limits`: `redTests` (4 red runs of its own specs in a row), `landFails` (3), `conflicts` (3). `stuckAfter` (45 minutes).
+- `checks` (of the run): commands every `flow land` of its lanes runs, with the ones of `flow.json`.
+- `flow run start <file>` copies it to `.git/flow/runs/<run>/`, next to `state.json` and one journal per lane. Nothing is kept in a session: any session can be lost and another goes on with `flow resume`.
+- A lane is `planned`, `coding` (shown as `gated`, `testing` or `landing` while that command runs), `blocked` (with a reason and what it needs), `landed` or `stopped`. flow refuses any other move. `flow land` ends it, `flow lane retry` opens it again.
+- Past a limit a lane is blocked: it can still test, but lands only after `flow lane retry`.
+- `flow gate --wait` (a lane) and `flow board --wait-event` (the coordinator) are background commands: the app wakes the session when they return.
 
 **rojo-flow.** Slots are served by [rojo-flow](https://github.com/riesegarder/rojo-flow), not stock Rojo: its own server plus a Studio plugin without UI (`RojoFlowPlugin.rbxm`, next to the stock `RojoManagedPlugin.rbxm`). flow installs the plugin itself whenever it's missing or another rojo-flow version installed it; open Studios load it without a restart. flow lists every served slot's place and port in `~/.flow/places.json`; rojo-flow servers serve that file on `127.0.0.1:34870` (slots never get that port), and the plugin in each Studio looks its place up there every 3 s. A listed place syncs by itself, with no Connect and no confirmation; any other place is left alone. When its server dies the plugin keeps retrying, so restarting a slot Studio was connected to (`restart`, `update`, `up`, `slot`, or push restarting a crashed server) toasts "reconnecting", waits, and toasts "reconnected". `flow ports` needs nothing in Studio either: the plugin looks the new port up. rojo-flow servers refuse the stock Rojo plugin, so a slot is never synced twice. `FLOW_ROJO_RECONNECT=1`/`0` overrides the plugin detection.
 

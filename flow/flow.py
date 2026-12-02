@@ -14,7 +14,12 @@
   flow verify                  (session) check Studio has the last stamp
   flow luau                    (session) run Luau in a free slot's Studio, with this worktree's code
   flow test                    (session) run DevTest specs in a free slot's Studio, with this worktree's code
+  flow shot / clip / console   (session) a screenshot, a video, the errors of play
   flow studio check            which Studios flow can reach
+  flow land                    (session) land this branch on main: rebase, checks, specs, push, one at a time
+  flow run / lane / gate / board / why / report / health   parallel runs, kept in files
+  flow resume                  after a restart: where everything is and what comes next
+  flow allow up                (session, with the user's words) sessions may bring slots up
   flow release                 (session) free the slot when done
   flow status / where / wait / log / port / prune / check
 """
@@ -40,7 +45,7 @@ from flowui import busy
 
 print = flowui.say  # colored output, plain when piped
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: no subprocess ever pops up a console window
 
@@ -52,7 +57,7 @@ if getattr(sys, "frozen", False) and WINDOWS:
     ctypes.windll.kernel32.SetDllDirectoryW(None)
 
 if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)  # a piped log shows progress
 
 
 def git_out(args, cwd=None):
@@ -86,6 +91,12 @@ LEASES = HERE / "leases.json"  # which session holds which slot
 LOCAL = HERE / "machine.json"  # this machine's slot ports, default slot, machine-only slots
 QUEUE = HERE / "queue"  # jobs waiting for a slot, one file each, named so they sort by arrival
 PLAY = HERE / "play.json"  # play sessions flow started: {slot: {job, pid, started}}
+SICK = HERE / "sick.json"  # slots no way led into: {slot: {since, tries, next, error}}
+GRANT = HERE / "grant.json"  # the user's word that sessions may bring slots up (`flow allow up`)
+NOTICE = HERE / "notice.json"  # the user was told that nothing reaches Studio: {at, msg}
+RUNS = HERE / "runs"  # one folder per run: run.json, state.json and a journal per lane
+LAND = HERE / "land"  # landings waiting their turn, like the queue
+HEALTH = HERE / "main-health.json"  # the last `flow health`: DevTest all on main
 HOLD_MINUTES = 30  # a session's hold on a slot ends after this long without a push or a job
 
 
@@ -112,7 +123,8 @@ def is_agent():
 
 
 def user_only(cmd):
-    # Starting or stopping a server forces the user to reconnect Studio, so agents may not.
+    # Starting or stopping a server forces the user to reconnect Studio, so agents may not. (`flow up` and `flow
+    # open` ask may_start() instead: the user can allow those.)
     if is_agent():
         die(f"`flow {cmd}` is a manual command for the user. Agents: don't start or stop servers or change slots; "
             "use `flow where` / `flow status`, and if nothing is served ask the user to run `flow up <slot>`.", 4)
@@ -139,8 +151,11 @@ def load_json(path, default, strict=False):
 def write_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(data, indent=2))
+        f.flush()
+        os.fsync(f.fileno())  # a power cut right after the replace would leave a file full of zeros
     patient(lambda: os.replace(tmp, path))
 
 
@@ -349,7 +364,8 @@ PROJECT_DEFAULTS = {
     "builtin": {"output": "error", "unused": "error", "const": "warn", "server-only": "warn"},
     "ignore": [".lune/**"],
     "reservedPorts": [],
-    "devtest": {"timeout": 900},
+    "devtest": {"timeout": 300},
+    "land": {"checks": []},
     "rules": [],
     "checks": [],
     "commands": {},
@@ -896,6 +912,7 @@ class StudioError(Exception):
     unreachable  no exe answers (missing, crashed, hung before initialize)
     lost         the reply was lost (dropped, timed out, exe exited): the call may still have run
     busy         Studio is there but can't take the call now (wrong mode, place loading)
+    stale        Studio has other code than was pushed (Rojo isn't syncing)
     refused      Studio answered with an error: retrying changes nothing"""
 
     def __init__(self, msg, kind="refused"):
@@ -1229,7 +1246,8 @@ def check_origin(main):
 
 
 def cmd_up(a):
-    user_only("up")
+    if a.tree or a.all:
+        user_only("up")
     cfg = config()
     names = slot_args(a)
     if a.all:
@@ -1241,6 +1259,7 @@ def cmd_up(a):
         targets = names or [pick_slot(cfg, None)[0]]
     if a.tree and len(targets) > 1:
         die("--tree serves one worktree: give one slot")
+    may_start("up", targets)
     check_origin(main_checkout())
     up_slots(targets, tree=a.tree, base=a.base, quiet=a.quiet, open_studio=not a.no_open)
 
@@ -1671,13 +1690,24 @@ def owner_alive(entry):
 JOB_KEYS = ("job", "what", "pid", "started")
 
 
+def booted():
+    """When this machine started, or 0 when it can't be told."""
+    if not WINDOWS:
+        return 0
+    import ctypes
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.GetTickCount64.restype = ctypes.c_ulonglong
+    return time.time() - k32.GetTickCount64() / 1000
+
+
 def job_live(lease):
     return bool(lease and lease.get("job")) and owner_alive(lease)
 
 
 def hold_live(lease):
     return (bool(lease) and lease.get("kind") != "job" and Path(lease["tree"]).exists()
-            and time.time() - lease["at"] < HOLD_MINUTES * 60)
+            and time.time() - lease["at"] < HOLD_MINUTES * 60 and lease["at"] > booted())
 
 
 def lease_live(lease):
@@ -2120,7 +2150,8 @@ def universe_of(place):
 def cmd_open(a):
     """Open the slots' places in Studio (a new device: every scratch place in one go). Already open ones are
     skipped."""
-    user_only("open")
+    if a.force or a.all:
+        user_only("open")
     cfg = config()
     names = slot_args(a)
     if a.all:
@@ -2128,6 +2159,9 @@ def cmd_open(a):
     else:
         check_slots(cfg, names)
         targets = names or [pick_slot(cfg, None)[0]]
+    may_start("open", targets)
+    if is_agent() and not all(can_open(cfg, x) for x in targets):
+        die("a Studio may already have it open: flow can't see every open place", 3)
     open_places(cfg, targets, force=a.force)
 
 
@@ -2702,16 +2736,17 @@ class LuauError(Exception):
     """The Luau code itself failed."""
 
 
-def waiting():
-    """The queue in order of arrival, without entries whose process is gone. Call it under lease_lock."""
-    out = []
-    for path in sorted(QUEUE.glob("*.json")) if QUEUE.exists() else []:
+def waiting(folder=None):
+    """The queue in order of arrival (landing jobs before the others), without entries whose process is gone. Call
+    it under lease_lock."""
+    folder, out = folder or QUEUE, []
+    for path in sorted(folder.glob("*.json")) if folder.exists() else []:
         e = load_json(path, None)
         if e and owner_alive(e):
             out.append(e)
         else:
             path.unlink(missing_ok=True)
-    return out
+    return sorted(out, key=lambda e: not e.get("first"))
 
 
 def assign(entries, slots, ls):
@@ -2745,19 +2780,209 @@ def ready_slots():
     return sorted(ok, key=lambda s: s != cfg["default"])
 
 
-def acquire(what, tree, want=None, wait=True):
-    """Take a slot for one job, queueing when none is free. Returns (slot, job id)."""
+# ---------------------------------------------------------------- sick slots, and bringing slots back
+
+SICK_BACKOFF = (60, 120, 300, 600)  # seconds before a slot that failed is tried again
+NOTICE_AFTER = float(os.environ.get("FLOW_NOTICE_AFTER") or 300)  # seconds without a way in before the user is told
+GIVE_UP_AFTER = float(os.environ.get("FLOW_GIVE_UP_AFTER") or 900)  # seconds without a way in before a job fails
+OPEN_WAIT = 240  # seconds a place may take to open in Studio and connect
+REOPEN_PER_HOUR = 3  # a slot whose place keeps closing isn't reopened forever
+
+
+def sick(slot):
+    """Why a slot isn't used right now, or None. Its time to be tried again may have come."""
+    e = load_json(SICK, {}).get(slot)
+    return e if e and time.time() < e["next"] else None
+
+
+def mark_sick(slot, error):
+    with lease_lock():
+        all_ = load_json(SICK, {})
+        old = all_.get(slot) or {"since": time.time(), "tries": 0}
+        pause = SICK_BACKOFF[min(old["tries"], len(SICK_BACKOFF) - 1)]
+        all_[slot] = {"since": old["since"], "tries": old["tries"] + 1, "next": time.time() + pause, "error": str(error)}
+        write_json(SICK, all_)
+    studio_log(f"{slot} is sick: {error}; tried again in {pause}s")
+
+
+def mark_well(slot):
+    """A job got into this slot's Studio."""
+    told = None
+    with lease_lock():
+        all_ = load_json(SICK, {})
+        if all_.pop(slot, None):
+            write_json(SICK, all_)
+            studio_log(f"{slot} answers again")
+        if NOTICE.exists():
+            told = load_json(NOTICE, {})
+            NOTICE.unlink(missing_ok=True)
+    if told:
+        notify("flow: Studio reachable again", f"{slot} answers; waiting jobs go on")
+
+
+def no_way_in(msg):
+    """Tell the user once that nothing reaches Studio, until something does again."""
+    with lease_lock():
+        if NOTICE.exists():
+            return
+        write_json(NOTICE, {"at": time.time(), "msg": msg})
+    studio_log(f"told the user: {msg}")
+    notify("flow: no way into Studio", msg)
+
+
+def grant():
+    """The user's running grant to bring slots up, or None."""
+    g = load_json(GRANT, None)
+    return g if g and time.time() < g["until"] else None
+
+
+def granted_up(g, cfg):
+    """The slots a grant brought up that still run."""
+    return [x for x in g.get("used", []) if x in cfg["slots"] and slot_report(cfg, x)[2]]
+
+
+def may_start(cmd, targets):
+    """Agents may `flow up` / `flow open` slots only under the user's grant: never one that runs already or is in
+    use, and no more than the grant's number at once."""
+    if not is_agent():
+        return
+    g = grant()
+    if not g:
+        die(f"`flow {cmd}` is a manual command for the user, unless they allow it: when they said so in this session, "
+            f"record it with `flow allow up --said \"<their words>\"`. Otherwise ask them to run `flow {cmd}`.", 4)
+    cfg = config()
+    for slot in targets:
+        _, _, running, n = slot_report(cfg, slot)
+        if n or (running and cmd == "up"):
+            die(f"{slot} is already up: starting it again would disconnect its Studio", 2)
+        lease = leases().get(slot)
+        if lease and lease_live(lease) and not same_path(lease["tree"], toplevel()):
+            die(f"{slot} is in use by {holder(lease)}", 2)
+    note_started(targets, cfg)
+
+
+def note_started(targets, cfg):
+    with lease_lock():
+        g = grant()
+        up = granted_up(g, cfg)
+        more = [x for x in targets if x not in up]
+        if len(up) + len(more) > g["max"]:
+            die(f"the user allowed {g['max']} slot(s) at once and {', '.join(up) or 'none'} run(s) already", 3)
+        g["used"] = up + more
+        g.setdefault("starts", []).extend({"slot": x, "at": time.time()} for x in more)
+        write_json(GRANT, g)
+
+
+def cmd_allow(a):
+    if a.off:
+        GRANT.unlink(missing_ok=True)
+        print("sessions may no longer bring slots up")
+        return
+    g = grant()
+    if a.what is None:
+        print(f"sessions may bring up {g['max']} slot(s) ({', '.join(g['slots'])}) until "
+              f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(g['until']))}: \"{g['said']}\"" if g else
+              "no grant: only the user brings slots up")
+        return
+    if not a.said or not a.said.strip():
+        die("--said is needed: the user's own words from this session, quoted")
+    cfg = config()
+    check_slots(cfg, a.slots)
+    slots = a.slots or [x for x in cfg["slots"] if slot_report(cfg, x)[2]] or list(cfg["slots"])
+    write_json(GRANT, {"max": a.max, "until": time.time() + a.hours * 3600, "said": a.said.strip(), "at": time.time(),
+                       "slots": slots, "session": session_ids(), "used": [], "starts": []})
+    print(f"until {time.strftime('%Y-%m-%d %H:%M', time.localtime(time.time() + a.hours * 3600))} sessions may bring up "
+          f"{a.max} of {', '.join(slots)} at once; `flow allow --off` ends it")
+
+
+def studio_processes():
+    return sum(n == "robloxstudiobeta.exe" for n in snapshot(fresh=True)[2].values())
+
+
+def bring_back(want=None):
+    """Under the user's grant: serve and open slots that went down (a restart, a crash). Returns the ones that are
+    connected now. One flow does it at a time; the others just wait."""
+    g = grant()
+    if not g:
+        return []
+    cfg = config()
+    with lease_lock():
+        at = HERE / "bringing-back.json"
+        other = load_json(at, None)
+        if other and owner_alive(other):
+            return []
+        write_json(at, {"pid": os.getpid(), "started": proc_start(os.getpid())})
+    back = []
+    try:
+        for slot in [want] if want else g["slots"]:
+            if slot not in cfg["slots"] or slot not in g["slots"]:
+                continue
+            _, _, running, n = slot_report(cfg, slot)
+            lease = leases().get(slot)
+            recent = [x for x in g.get("starts", []) if x["slot"] == slot and time.time() - x["at"] < 3600]
+            if n or (lease and lease_live(lease) and not same_path(lease["tree"], toplevel())):
+                continue
+            if len(recent) >= REOPEN_PER_HOUR:
+                studio_log(f"{slot} was brought back {len(recent)} times this hour: left alone")
+                continue
+            if len([x for x in granted_up(grant(), cfg) if x != slot]) >= g["max"]:
+                continue
+            with lease_lock():
+                now = grant()
+                if not now:
+                    break
+                now["used"] = [x for x in granted_up(now, cfg) if x != slot] + [slot]
+                now.setdefault("starts", []).append({"slot": slot, "at": time.time()})
+                write_json(GRANT, now)
+            print(f"bringing {slot} back (allowed by the user)")
+            studio_log(f"bringing {slot} back")
+            try:
+                if not running:
+                    up_slots([slot], quiet=True, open_studio=False)
+                if not slot_report(cfg, slot)[3]:
+                    await_open([slot], quiet=True, timeout=8, hint=False)  # Studio may have it open already
+                if not slot_report(cfg, slot)[3] and can_open(cfg, slot):
+                    if open_places(cfg, [slot]):
+                        await_open([slot], quiet=True, timeout=OPEN_WAIT, hint=False)
+            except SystemExit:  # die() said why
+                continue
+            if slot_report(cfg, slot)[3]:
+                back.append(slot)
+                with lease_lock():
+                    all_ = load_json(SICK, {})
+                    if all_.pop(slot, None):
+                        write_json(SICK, all_)
+    finally:
+        (HERE / "bringing-back.json").unlink(missing_ok=True)
+    return back
+
+
+def can_open(cfg, slot):
+    """Opening a place that a Studio already has would give two of them: only when flow can see what is open."""
+    try:
+        with StudioMCP() as mcp:
+            seen = mcp.studios()
+            return (len(seen) >= studio_processes()
+                    and all(int(x.get("placeId") or 0) != cfg["slots"][slot]["placeId"] for x in seen))
+    except (StudioError, OSError, ValueError):
+        return not studio_processes()
+
+
+def acquire(what, tree, want=None, wait=True, first=False, avoid=()):
+    """Take a slot for one job, queueing when none is free. Returns (slot, job id). Sick slots and the ones in avoid
+    are left alone. first: a landing's job, ahead of the others."""
     if want:
         pick_slot(config(), want)
     pid = os.getpid()
     me = {"id": os.urandom(4).hex(), "what": what, "tree": str(tree), "slot": want, "pid": pid,
-          "started": proc_start(pid), "at": time.time()}
+          "started": proc_start(pid), "at": time.time(), "first": first}
     path = QUEUE / f"{time.time_ns():020d}-{pid}.json"
-    seen, shown = 0, None
+    begun, seen, shown, tried = time.time(), 0, None, 0
     try:
         write_json(path, me)
         while True:
-            ready = ready_slots()
+            served = ready_slots()
+            ready = [x for x in served if x not in avoid and not sick(x)]
             with lease_lock():
                 entries = waiting()
                 l = leases()
@@ -2768,11 +2993,36 @@ def acquire(what, tree, want=None, wait=True):
                                "job": me["id"], "what": what, "pid": pid, "started": me["started"]}
                     save_leases(l)
                     return slot, me["id"]
-            if ready and (not want or want in ready):
+            ok = ready if not want else [x for x in ready if x == want]
+            up = served if not want else [x for x in served if x == want]
+            if ok:
                 seen = time.time()
-            elif time.time() - seen > 60:  # at once when none ever was; a slot whose rojo restarts comes back
-                die(f"no Studio to run this in: {want + ' is not' if want else 'no slot is'} served with Studio "
-                    "connected (`flow status`). Ask the user to run `flow up` and open the place.", 4)
+            elif up and not wait:
+                why = "; ".join(f"{x}: {(sick(x) or {}).get('error', 'busy')}" for x in up)
+                die(why, 4 if any(sick(x) for x in up) else 3)
+            else:
+                if not up and grant() and time.time() - tried > 30:
+                    bring_back(want)
+                    tried = time.time()
+                    continue
+                since = seen or begun
+                gone = time.time() - since
+                if up:  # served, but no way into it works
+                    errors = load_json(SICK, {})
+                    why = "; ".join(f"{x}: {errors[x]['error']}" for x in up if x in errors) or "every slot is busy"
+                else:
+                    why = f"{want + ' is not' if want else 'no slot is'} served with Studio connected (`flow status`)"
+                limit = GIVE_UP_AFTER if up or grant() or open_runs() else 60 if seen else 0
+                if gone > NOTICE_AFTER:
+                    no_way_in(why)
+                if gone > limit:
+                    die(f"no Studio to run this in: {why}. "
+                        + ("" if up else "Ask the user to run `flow up` and open the place."), 4)
+                if shown != "no way":
+                    print(f"waiting for a slot: {why}")
+                    shown = "no way"
+                time.sleep(1)
+                continue
             if not wait:
                 die("every usable slot is busy (`flow status`)", 3)
             pos = next((i for i, e in enumerate(entries, 1) if e["id"] == me["id"]), 1)
@@ -2800,17 +3050,9 @@ def finish(slot, job):
         save_leases(l)
 
 
-@contextlib.contextmanager
-def studio_job(what, tree, want=None, wait=True):
-    slot, job = acquire(what, tree, want, wait)
-    try:
-        yield slot, job
-    finally:
-        finish(slot, job)
-
-
 BUSY_WAIT = float(os.environ.get("FLOW_BUSY_WAIT") or 60)  # seconds a job waits for a busy Studio
-PLAY_WAIT = 60  # seconds play may take to start or stop
+SYNC_WAIT = 60  # seconds Rojo may take to bring a push into Studio
+PLAY_WAIT = 120  # seconds play may take to start or stop
 CHECK_WAIT = 15  # seconds the state may take to show a call whose reply was lost
 
 
@@ -3001,51 +3243,85 @@ def run_luau(mcp, sid, code, dm="Edit", timeout=120):
     return value
 
 
-EXIT = {"unreachable": 4, "lost": 4, "refused": 4, "busy": 3}
+EXIT = {"unreachable": 4, "lost": 4, "refused": 4, "busy": 3, "stale": 5}
 
 
 @contextlib.contextmanager
-def job_studio(what, a, fresh=False):
+def job_studio(what, a, fresh=False, src=None, first=False):
     """Everything a Studio job needs: yields (mcp, sid, slot, job, in_play, stamp) with this worktree's code in that
     Studio. Edit mode: pushed when the stage doesn't have it yet. In play (only in the session's own held slot):
-    refused unless the running code is this worktree's. fresh: play an earlier job kept is stopped first."""
+    refused unless the running code is this worktree's. fresh: play an earlier job kept is stopped first. A slot flow
+    can't get into is left for another one (--slot: waits for it)."""
     heal()
-    src = synced_source()
+    src = src or synced_source()
     if is_stage(src):
         die("run this in your session's own worktree, not a stage", 2)
-    with studio_job(what, src, a.slot, not a.no_wait) as (slot, job):
-        sinfo = config()["slots"][slot]
-        held = leases().get(slot, {}).get("kind") == "hold"
+    avoid = set()
+    while True:
+        slot, job = acquire(what, src, a.slot, not a.no_wait, first, avoid)
+        LAST.update(slot=slot, job=job)
+        mcp = StudioMCP()
         try:
-            with StudioMCP() as mcp:
-                ids = mcp.studios_for(sinfo["placeId"])
-                if not ids:
-                    raise StudioError(f"no open Studio has {sinfo['label']} (or Studio's MCP server is off)", "unreachable")
-                sid = ids[0]
-                stop_leftover_play(mcp, sid, slot, kept=held and not fresh)
-                mode = wait_until(mcp, sid, lambda m, d: m == "Edit" or held, BUSY_WAIT,
-                                  f"Waiting for {sinfo['label']} to leave play (flow didn't start it)")
-                dst = served_tree(slot)
-                value = stage_stamp(src, dst) if dst else None
-                if mode == "Edit":
-                    if not value:
-                        value = push_files(src, slot, sinfo)
-                    status, _, detail = stamp_check(sinfo["placeId"], value)
-                    if status == "stale":
-                        die(f"Studio ({sinfo['label']}) has stamp {detail!r}, not {value}: Rojo isn't syncing. "
-                            "Test nothing.", 5)
-                    if status != "synced":
-                        raise StudioError(f"can't read the stamp: {detail}", "unreachable")
-                else:
-                    have = mcp.luau(sid, f'{stamp_lookup()} return "{STAMP_TAG}" .. tostring(v and v.Value)', "Server",
-                                    read_only=True)
-                    if not value or f"{STAMP_TAG}{value}" not in have:
-                        die(f"{sinfo['label']} is in play with other code than this worktree's: stop play, then run "
-                            "this again.", 5)
-                yield mcp, sid, slot, job, mode != "Edit", value
-        except StudioError as e:
-            studio_log(f"{what} on {slot}: {e}")
-            die(f"{slot}: {e}", EXIT[e.kind])
+            try:
+                mcp.__enter__()
+                sid, in_play, value = ready_studio(mcp, src, slot, job, fresh)
+            except (StudioError, OSError) as e:
+                kind = getattr(e, "kind", "unreachable")
+                studio_log(f"{what} on {slot}: {e}")
+                if kind not in ("busy", "stale"):
+                    mark_sick(slot, e)
+                    if a.no_wait:
+                        die(f"{slot}: {e}", EXIT[kind])
+                    print(f"{slot}: {e}; " + ("trying again" if a.slot else "trying another slot"))
+                    continue
+                avoid.add(slot)
+                if a.slot or a.no_wait or not set(ready_slots()) - avoid:
+                    die(f"{slot}: {e}", EXIT[kind])
+                print(f"{slot}: {e}; trying another slot")
+                continue
+            mark_well(slot)
+            try:
+                yield mcp, sid, slot, job, in_play, value
+            except StudioError as e:
+                studio_log(f"{what} on {slot}: {e}")
+                die(f"{slot}: {e}", EXIT[e.kind])
+            return
+        finally:
+            mcp.__exit__()
+            finish(slot, job)
+
+
+def ready_studio(mcp, src, slot, job, fresh):
+    """(studio id, in play, stamp) of a slot's Studio once it has src's code and can take a job."""
+    sinfo = config()["slots"][slot]
+    held = leases().get(slot, {}).get("kind") == "hold"
+    ids = mcp.studios_for(sinfo["placeId"])
+    if not ids:
+        raise StudioError(f"no open Studio has {sinfo['label']} (or Studio's MCP server is off)", "unreachable")
+    sid = ids[0]
+    stop_leftover_play(mcp, sid, slot, kept=held and not fresh)
+    mode = wait_until(mcp, sid, lambda m, d: m == "Edit" or held, BUSY_WAIT,
+                      f"Waiting for {sinfo['label']} to leave play (flow didn't start it)")
+    dst = served_tree(slot)
+    value = stage_stamp(src, dst) if dst else None
+    if mode == "Edit":
+        if not value:
+            value = push_files(src, slot, sinfo)
+        status, _, detail = stamp_check(sinfo["placeId"], value, SYNC_WAIT)
+        if status == "stale":
+            raise StudioError(f"Studio ({sinfo['label']}) has stamp {detail!r}, not {value}: Rojo isn't syncing. "
+                              "Test nothing.", "stale")
+        if status != "synced":
+            raise StudioError(f"can't read the stamp: {detail}", "unreachable")
+    else:
+        have = mcp.luau(sid, f'{stamp_lookup()} return "{STAMP_TAG}" .. tostring(v and v.Value)', "Server",
+                        read_only=True)
+        if not value or f"{STAMP_TAG}{value}" not in have:
+            die(f"{sinfo['label']} is in play with other code than this worktree's: stop play, then run this again.", 5)
+    return sid, mode != "Edit", value
+
+
+LAST = {}  # what the running command did, for the lane's journal: slot, job, note
 
 
 def cmd_luau(a):
@@ -3128,12 +3404,13 @@ def devtest_state(mcp, sid, nonce):
 
 
 def devtest_run(mcp, sid, target, stamp, timeout):
-    """Run one DevTest target and return its result. Setting the same request twice runs it once."""
+    """Run one DevTest target and return its result. Setting the same request twice runs it once. timeout: seconds
+    without progress (a whole `all` takes as long as it takes)."""
     nonce = os.urandom(6).hex()
     request = f"{target}@{stamp}#{nonce}"
     mcp.luau(sid, f"workspace:SetAttribute(\"DevTestRun\", {luau_string(request)})", "Server", read_only=True)
     start = time.time()
-    quiet, shown, told, last = start + 30, "", start, "nothing yet"
+    quiet, shown, told, last, moved = start + 30, "", start, "nothing yet", start
     with busy(f"DevTest {target}"):
         while True:
             try:
@@ -3141,15 +3418,16 @@ def devtest_run(mcp, sid, target, stamp, timeout):
                 quiet = time.time() + 30
                 if done:
                     return json.loads(attribute_text(mcp, sid, "DevTestResult"))
-                last = progress or last
+                if progress and progress != last:
+                    last, moved = progress, time.time()
                 if progress and progress != shown and time.time() - told > 20:
                     print(f"  {progress}")
                     shown, told = progress, time.time()
             except StudioError as e:
                 if e.kind == "refused" or time.time() > quiet:
                     raise StudioError(f"lost the run of {target} (last: {last}): {e}", e.kind)
-            if time.time() - start > timeout:
-                raise StudioError(f"{target} isn't done after {timeout:g}s (last: {last})", "busy")
+            if time.time() - moved > timeout:
+                raise StudioError(f"{target}: nothing moved for {timeout:g}s (last: {last})", "busy")
             time.sleep(1)
 
 
@@ -3186,7 +3464,7 @@ for _, e in game:GetService("LogService"):GetLogHistory() do
 	local kind = if e.messageType == Enum.MessageType.MessageError then "error" elseif e.messageType == Enum.MessageType.MessageWarning then "warning" else nil
 	if kind and e.timestamp >= %d and string.sub(e.message, 1, 9) ~= "[DevTest]" then
 		n += 1
-		if #out < 100 then table.insert(out, { kind = kind, text = string.sub(e.message, 1, (utf8.offset(e.message, 0, 401) or 401) - 1) }) end
+		if #out < 100 then table.insert(out, { kind = kind, text = if #e.message > 400 then string.sub(e.message, 1, utf8.offset(e.message, 0, 401) - 1) else e.message }) end
 	end
 end
 return "<<console|" .. game:GetService("HttpService"):JSONEncode({ n = n, lines = out }) .. "|console>>" """
@@ -3251,12 +3529,46 @@ def devtest_ready(mcp, sid, stamp):
         die(f"DevTest is already running ({progress})", 3)
 
 
-def cmd_test(a):
+QUARANTINE = "docs/devtest-quarantine.json"  # {"Spec.case": {owner, date, reason}}: known failures
+
+
+def quarantine(tree):
+    return load_json(Path(tree) / QUARANTINE, {}, strict=True)
+
+
+def quarantine_streaks(tally, known):
+    """How often in a row each quarantined case passed; the ones that did three times may leave."""
+    path = HERE / "quarantine.json"
+    with lease_lock():
+        old = load_json(path, {})
+        new = {n: old.get(n, 0) for n in known}
+        for n, t in tally.items():
+            if n in known and t["runs"]:
+                new[n] = new[n] + t["passes"] if t["passes"] == t["runs"] else 0
+        write_json(path, new)
+    return sorted(n for n, k in new.items() if k >= 3 and n in tally)
+
+
+def run_tests(a, what, src=None, first=False):
+    """Run DevTest targets; counts for the lane when its own specs ran."""
+    bound = bound_lane(src or toplevel())
+    with lane_doing(bound, "testing", what):
+        got = run_targets(a, what, src, first)
+    LAST["note"] = f"{got['passed']} passed, {len(got['failed'])} failed" + (f": {', '.join(sorted(got['failed'])[:3])}" if got["failed"] else "")
+    if bound and not first:
+        own = run_spec(bound[0])["lanes"][bound[1]].get("specs", [])
+        red = [n for n in got["failed"] if n.split(".", 1)[0] in {x.split(".", 1)[0] for x in own}]
+        ran = any(t.split(".", 1)[0] in {x.split(".", 1)[0] for x in own} or t == "all" for t in a.targets)
+        if red or (ran and got["ok"]):
+            counted(*bound, "redTests", add=bool(red))
+    return got
+
+
+def run_targets(a, what, src, first):
     timeout = a.timeout or project()["devtest"]["timeout"]
-    if a.repeat < 1:
-        die("--repeat needs 1 or more")
     start, runs, lines = time.time(), [], []
-    with job_studio("flow test " + " ".join(a.targets), a, fresh=True) as (mcp, sid, slot, job, in_play, stamp):
+    known = quarantine(src or toplevel())
+    with job_studio(what, a, fresh=True, src=src, first=first) as (mcp, sid, slot, job, in_play, stamp):
         since = int(time.time()) if in_play else 0
         data = {"job": job, "slot": slot, "stamp": stamp, "targets": a.targets, "repeat": a.repeat, "at": start}
         try:
@@ -3284,34 +3596,1148 @@ def cmd_test(a):
                 stop_play(mcp, sid, slot)
     tally = devtest_tally(runs)
     errors = [f"{r['target']}: {r['error']}" for r in runs if r.get("error")]
-    failed = {n: t for n, t in tally.items() if t["passes"] < t["runs"]}
-    ran = sum(t["runs"] for t in tally.values())
-    if not ran and not errors:
+    red = {n: t for n, t in tally.items() if t["passes"] < t["runs"]}
+    failed = {n: t for n, t in red.items() if n not in known}
+    if not sum(t["runs"] for t in tally.values()) and not errors:
         errors.append("no case ran" + (": every one was skipped" if tally else ""))
-    ok = not failed and not errors
-    stale = any("STALE CODE" in e for e in errors)
-    if a.json:
-        sys.stdout.write(json.dumps({**data, "ok": ok, "cases": tally, "errors": errors, "console": lines,
-                                     "seconds": round(time.time() - start, 1), "file": str(path)}) + "\n")
-    else:
-        for name, t in failed.items():
-            print(f"FAIL {name}" + (f" ({t['passes']}/{t['runs']} passed)" if a.repeat > 1 else ""))
+    skipped = sum(t["skipped"] > 0 for t in tally.values())
+    return {**data, "ok": not failed and not errors, "cases": tally, "failed": failed, "errors": errors,
+            "quarantined": {n: t for n, t in red.items() if n in known}, "skipped": skipped,
+            "passed": len(tally) - len(red) - skipped, "leave": quarantine_streaks(tally, known), "console": lines,
+            "seconds": round(time.time() - start, 1), "file": str(path), "kept": a.keep_play and not in_play}
+
+
+def show_tests(a, got):
+    def cases(word, some):
+        for name, t in some.items():
+            print(f"{word} {name}" + (f" ({t['passes']}/{t['runs']} passed)" if a.repeat > 1 else ""))
             for e in t["errors"]:
                 print("  " + e.strip().replace("\n", "\n  "))
-        for e in errors:
-            print(f"ERROR {e}")
-        show_console(lines)
-        slow = sorted((n for n in tally if tally[n]["seconds"] >= 5), key=lambda n: -tally[n]["seconds"])[:5]
-        if slow:
-            print("slowest: " + ", ".join(f"{n} {tally[n]['seconds']:.1f}s" for n in slow))
-        skipped = sum(t["skipped"] > 0 for t in tally.values())
-        print(f"{'PASS' if ok else 'FAILED'}: {len(tally) - len(failed) - skipped} case(s) passed, {len(failed)} failed"
-              + (f", {skipped} skipped" if skipped else "") + (f", {a.repeat} runs each" if a.repeat > 1 else "")
-              + f" in {time.time() - start:.0f}s ({slot}, {stamp}); {path}")
-    if a.keep_play and not in_play and runs:
-        print(f"play is still on in {slot}, held for this worktree; its next `flow test` stops it")
+
+    cases("FAIL", got["failed"])
+    cases("quarantined, fails:", got["quarantined"])
+    for e in got["errors"]:
+        print(f"ERROR {e}")
+    show_console(got["console"])
+    tally = got["cases"]
+    slow = sorted((n for n in tally if tally[n]["seconds"] >= 5), key=lambda n: -tally[n]["seconds"])[:5]
+    if slow:
+        print("slowest: " + ", ".join(f"{n} {tally[n]['seconds']:.1f}s" for n in slow))
+    if got["leave"]:
+        print(f"passed three times in a row, ready to leave the quarantine: {', '.join(got['leave'])}")
+    print(f"{'PASS' if got['ok'] else 'FAILED'}: {got['passed']} case(s) passed, {len(got['failed'])} failed"
+          + (f", {len(got['quarantined'])} quarantined" if got["quarantined"] else "")
+          + (f", {got['skipped']} skipped" if got["skipped"] else "") + (f", {a.repeat} runs each" if a.repeat > 1 else "")
+          + f" in {got['seconds']:.0f}s ({got['slot']}, {got['stamp']}); {got['file']}")
+
+
+def cmd_test(a):
+    if a.repeat < 1:
+        die("--repeat needs 1 or more")
+    got = run_tests(a, "flow test " + " ".join(a.targets))
+    if a.json:
+        sys.stdout.write(json.dumps(got) + "\n")
+    else:
+        show_tests(a, got)
+    if got["kept"]:
+        print(f"play is still on in {got['slot']}, held for this worktree; its next `flow test` stops it")
+    if not got["ok"]:
+        sys.exit(5 if any("STALE CODE" in e for e in got["errors"]) else 1)
+
+
+# ---------------------------------------------------------------- captures
+
+CLIPS = "clips"  # next to the main checkout
+
+
+def capture_path(name, ext):
+    if not re.fullmatch(r"[\w.-]+", name):
+        die("a capture's name has only letters, digits, - _ and .")
+    folder = main_checkout().parent / CLIPS
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / (name if name.lower().endswith(ext) else name + ext)
+
+
+def setup_code(path):
+    if path and not Path(path).is_file():
+        die(f"no file {path}")
+    return read_raw(path) if path else None
+
+
+@contextlib.contextmanager
+def capture_studio(what, a):
+    """A slot in play, with the setup run on the Client: what a clip or a screenshot needs."""
+    setup = setup_code(a.setup)
+    with job_studio(what, a) as (mcp, sid, slot, job, in_play, stamp):
+        try:
+            if not in_play:
+                start_play(mcp, sid, slot, job)
+                devtest_ready(mcp, sid, stamp)
+            if setup:
+                try:
+                    run_luau(mcp, sid, setup, "Client")
+                except LuauError as e:
+                    die(f"the setup failed: {e}", 1)
+            yield mcp, sid, stamp, slot
+        finally:
+            if not in_play:
+                stop_play(mcp, sid, slot)
+
+
+def cmd_shot(a):
+    import base64
+
+    path = capture_path(a.name, ".jpg")
+    with capture_studio("flow shot", a) as (mcp, sid, stamp, _):
+        if a.seconds:
+            time.sleep(a.seconds)
+        args = {"studio_id": sid, "capture_id": f"flow_{os.urandom(4).hex()}"}
+        image = next((c for c in mcp.call("screen_capture", args, 60) if c.get("type") == "image"), None)
+        if not image:
+            raise StudioError("the screenshot came back without an image", "refused")
+        path.write_bytes(base64.b64decode(image["data"]))
+    LAST["note"] = str(path)
+    show_capture(a, path)
+
+
+def cmd_clip(a):
+    path = capture_path(a.name, ".mp4")
+    result = None
+    with capture_studio("flow clip", a) as (mcp, sid, stamp, _):
+        video = {"studio_id": sid, "datamodel_type": "Client"}
+        mcp.call("video_capture", {**video, "is_start": True}, 60)
+        try:
+            if a.with_:
+                result = devtest_run(mcp, sid, a.with_, stamp, a.timeout or project()["devtest"]["timeout"])
+            if a.seconds or not a.with_:
+                time.sleep(a.seconds or 10)
+        finally:
+            text = "\n".join(c.get("text", "") for c in mcp.call("video_capture", {**video, "is_start": False}, 120))
+    made = video_file(text)
+    if not made:
+        die(f"no video came back: {text.strip()[:600]}", 4)
+    shutil.copyfile(made, path)
+    LAST["note"] = str(path)
+    show_capture(a, path, text)
+    failed = [c["name"] for c in devtest_cases(result or {}) if not c["pass"] and not c["skipped"]]
+    if failed or (result or {}).get("error"):
+        die(f"the case failed while it was recorded: {', '.join(failed) or result['error']}", 1)
+
+
+def video_file(text):
+    """The video's path in video_capture's answer (JSON with the files it wrote)."""
+    for found in re.findall(r'"((?:[^"\\]|\\.)+?\.(?:mp4|webm))"', text) + re.findall(r"(\S+\.(?:mp4|webm))", text):
+        try:
+            path = Path(json.loads(f'"{found}"')) if "\\\\" in found else Path(found)
+        except ValueError:
+            continue
+        if path.is_file():
+            return path
+    return None
+
+
+def show_capture(a, path, detail=""):
+    if a.json:
+        sys.stdout.write(json.dumps({"path": str(path), "bytes": path.stat().st_size, "seconds": a.seconds}) + "\n")
+    else:
+        print(f"{path} ({path.stat().st_size / 1e6:.1f} MB)")
+
+
+def cmd_console(a):
+    """Errors and warnings of a slot that is in play now. Takes no slot."""
+    slot = one_slot(a) or lease_of(toplevel()) or config()["default"]
+    sinfo = pick_slot(config(), slot)[1]
+    try:
+        with StudioMCP() as mcp:
+            ids = mcp.studios_for(sinfo["placeId"])
+            if not ids:
+                raise StudioError(f"no open Studio has {sinfo['label']}", "unreachable")
+            if "Server" not in mcp.mode(ids[0])[1]:
+                die(f"{slot} isn't in play", 2)
+            lines = console(mcp, ids[0])
+    except StudioError as e:
+        die(f"{slot}: {e}", EXIT[e.kind])
+    lines = [e for e in lines if e["kind"] == "error" or not a.errors]
+    if a.json:
+        sys.stdout.write(json.dumps(lines) + "\n")
+    else:
+        show_console(lines, 100) if lines else print("no errors or warnings")
+
+
+# ---------------------------------------------------------------- runs: lanes, their states, record and landing
+# A run is a set of lanes (one session each). Everything about it is in .git/flow/runs/<run>/: run.json (what was
+# planned), state.json (where each lane is) and <lane>.jsonl (what it did). No session holds any of it, so a session,
+# or every session, can be gone and start again from the files: `flow resume`.
+
+LANE_STATES = ("planned", "coding", "landed", "blocked", "stopped")
+MOVES = {("planned", "coding"), ("planned", "stopped"), ("coding", "landed"), ("coding", "blocked"),
+         ("coding", "stopped"), ("blocked", "coding"), ("blocked", "stopped"), ("stopped", "coding"),
+         ("landed", "coding")}
+REASONS = ("studio_unreachable", "red_test_cap", "land_fail_cap", "conflict_cap", "stuck", "needs_human")
+LIMITS = {"redTests": 4, "landFails": 3, "conflicts": 3}
+LIMIT_REASON = {"redTests": "red_test_cap", "landFails": "land_fail_cap", "conflicts": "conflict_cap"}
+STUCK_AFTER = 45  # minutes without a flow command, a commit or an edit
+JOURNALED = {"push", "verify", "luau", "test", "clip", "shot", "gate", "land", "doctor", "check", "health"}
+
+
+def session_ids():
+    return {"cli": os.environ.get("CLAUDE_CODE_SESSION_ID"), "app": os.environ.get("CLAUDE_CODE_HOST_SESSION_ID")}
+
+
+def run_dir(name):
+    if not re.fullmatch(r"[\w.-]+", name or ""):
+        die("a run's name has only letters, digits, - _ and .")
+    return RUNS / name
+
+
+def load_kept(path):
+    """A state file, or its second copy when a power cut broke it."""
+    for p in (path, path.with_name(path.name + ".bak")):
+        try:
+            return json.loads(read_raw(p))
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            studio_log(f"{p} is broken")
+    return None
+
+
+def write_kept(path, data):
+    write_json(path, data)
+    write_json(path.with_name(path.name + ".bak"), data)
+
+
+def run_spec(name):
+    spec = load_kept(run_dir(name) / "run.json")
+    if spec is None:
+        die(f"no run {name!r} on this machine (`flow run list`; `flow run start <file>` adds one)", 2)
+    return spec
+
+
+def run_state(name):
+    return load_kept(run_dir(name) / "state.json") or {"lanes": {}}
+
+
+def lane_entry(st, lane):
+    return st["lanes"].get(lane) or {"state": "planned", "since": 0, "counts": {}}
+
+
+@contextlib.contextmanager
+def lane_edit(name, lane):
+    """Change a lane's entry: what the block does to it is saved, under the lock."""
+    with lease_lock():
+        st = run_state(name)
+        e = lane_entry(st, lane)
+        yield e
+        st["lanes"][lane] = e
+        write_kept(run_dir(name) / "state.json", st)
+
+
+def journal(name, lane, **line):
+    path = run_dir(name) / f"{lane}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"t": round(time.time(), 1), **line}, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def journal_lines(name, lane):
+    out = []
+    try:
+        text = read_raw(run_dir(name) / f"{lane}.jsonl")
+    except FileNotFoundError:
+        return out
+    for l in text.splitlines():
+        try:
+            out.append(json.loads(l))
+        except ValueError:  # cut off by a crash
+            pass
+    return out
+
+
+def open_runs():
+    if not RUNS.exists():
+        return []
+    out = []
+    for d in sorted(RUNS.iterdir()):
+        if (d / "run.json").exists() and not (load_kept(d / "state.json") or {}).get("closed"):
+            out.append(d.name)
+    return out
+
+
+def set_state(name, lane, new, why="", need="", **more):
+    with lane_edit(name, lane) as e:
+        old = e["state"]
+        if old == new:
+            return e
+        if (old, new) not in MOVES:
+            die(f"{lane} is {old}: it can't become {new}", 2)
+        e.update(state=new, since=time.time(), reason=why if new == "blocked" else None,
+                 need=need if new == "blocked" else None, **more)
+        e.pop("doing", None)
+    journal(name, lane, event="state", old=old, new=new, why=why, need=need)
+    return e
+
+
+def lane_now(e):
+    """The state to show: while a gate, test or landing runs, that. A dead process's doesn't count."""
+    doing = e.get("doing")
+    return doing["state"] if doing and e["state"] == "coding" and owner_alive(doing) else e["state"]
+
+
+@contextlib.contextmanager
+def lane_doing(bound, what, text):
+    if not bound:
+        yield
+        return
+    with lane_edit(*bound) as e:
+        outer = e.get("doing") if owner_alive(e.get("doing") or {}) else None
+        e["doing"] = {"state": what, "what": text, "pid": os.getpid(), "started": proc_start(os.getpid()),
+                      "at": time.time()}
+    try:
+        yield
+    finally:
+        with lane_edit(*bound) as e:
+            if e.get("doing", {}).get("pid") == os.getpid():
+                e["doing"] = outer
+                if not outer:
+                    e.pop("doing")
+
+
+def bound_lane(tree=None):
+    """(run, lane) this worktree works on, or None."""
+    tree = tree or toplevel()
+    for name in open_runs():
+        for lane, e in run_state(name)["lanes"].items():
+            if e.get("tree") and same_path(e["tree"], tree):
+                return name, lane
+    return None
+
+
+def which_lane(args, need=True):
+    """(run, lane) from the arguments, else this worktree's."""
+    if len(args) == 1 and len(open_runs()) == 1 and args[0] in run_spec(open_runs()[0])["lanes"]:
+        return open_runs()[0], args[0]
+    if len(args) >= 2:
+        if args[1] not in run_spec(args[0])["lanes"]:
+            die(f"{args[0]} has no lane {args[1]!r}: {', '.join(run_spec(args[0])['lanes'])}", 2)
+        return args[0], args[1]
+    bound = bound_lane()
+    if not bound and need:
+        die("this worktree is on no lane: `flow lane start <run> <lane>` first, or name the run and the lane", 2)
+    return bound
+
+
+def counted(name, lane, what, add=True):
+    """Count a failed attempt (add=False: one that worked starts over). Past its limit the lane is blocked."""
+    spec = run_spec(name)
+    limit = {**LIMITS, **spec.get("limits", {}), **spec["lanes"][lane].get("limits", {})}[what]
+    with lane_edit(name, lane) as e:
+        n = e.setdefault("counts", {})[what] = e.get("counts", {}).get(what, 0) + 1 if add else 0
+        at = e["state"]
+    if add and n >= limit and at == "coding":
+        need = {"redTests": f"its own specs failed {n} times in a row", "landFails": f"{n} landings failed their checks",
+                "conflicts": f"{n} landings hit conflicts"}[what]
+        set_state(name, lane, "blocked", LIMIT_REASON[what], need)
+        print(f"{lane} is now blocked ({need}): write what you know with `flow lane note`, and wait for the coordinator "
+              "(`flow lane retry`)")
+
+
+# ---------------- the run file
+
+def check_run(spec, name):
+    lanes = spec.get("lanes")
+    if not isinstance(lanes, dict) or not lanes:
+        die(f"{name}: a run file needs lanes")
+    for lane, c in lanes.items():
+        if not re.fullmatch(r"[\w-]+", lane) or not isinstance(c, dict):
+            die(f"{name}: lane {lane!r}: a name of letters, digits, - and _, with a block")
+        for key in ("after", "landAfter"):
+            for other in c.get(key, []):
+                if other != "*" and other not in lanes:
+                    die(f"{name}: {lane} has {key} {other!r}, which is no lane of it")
+        unknown = set({**c.get("limits", {}), **spec.get("limits", {})}) - set(LIMITS)
+        if unknown:
+            die(f"{name}: unknown limits {', '.join(sorted(unknown))}")
+
+    def needs(lane, seen=()):
+        if lane in seen:
+            die(f"{name}: these lanes wait for each other: {' -> '.join([*seen, lane])}")
+        for other in gate_lanes(spec, lane, "after") + gate_lanes(spec, lane, "landAfter"):
+            needs(other, (*seen, lane))
+
+    for lane in lanes:
+        needs(lane)
+
+
+def gate_lanes(spec, lane, key):
+    """The lanes this one waits for. "*" is every lane that ends (not a keeper, not one that waits for "*" too)."""
+    c, out = spec["lanes"][lane], []
+    for other in c.get(key, []):
+        if other != "*":
+            out.append(other)
+            continue
+        out += [x for x, d in spec["lanes"].items() if x != lane and not d.get("keepOpen")
+                and "*" not in d.get("after", []) + d.get("landAfter", [])]
+    return list(dict.fromkeys(out))
+
+
+def cmd_run(a):
+    if a.action == "list":
+        for name in open_runs():
+            print(f"{name}: " + ", ".join(f"{l} {lane_now(lane_entry(run_state(name), l))}" for l in run_spec(name)["lanes"]))
+        if not open_runs():
+            print("no run is open on this machine")
+        return
+    if not a.target:
+        die(f"flow run {a.action} needs a " + ("run file" if a.action == "start" else "run"))
+    if a.action == "close":
+        run_spec(a.target)
+        with lease_lock():
+            st = run_state(a.target)
+            st["closed"] = time.time()
+            write_kept(run_dir(a.target) / "state.json", st)
+        print(f"{a.target} is closed; its files stay in {run_dir(a.target)}")
+        return
+    if not Path(a.target).is_file():
+        die(f"no file {a.target}")
+    spec = load_json(a.target, {}, strict=True)
+    name = spec.get("run") or Path(a.target).stem
+    check_run(spec, name)
+    known = run_dir(name) / "run.json"
+    with lease_lock():
+        before = load_kept(known)
+        st = run_state(name)
+        gone = [l for l, e in st["lanes"].items() if l not in spec["lanes"] and e["state"] in ("coding", "blocked")]
+        if gone:
+            die(f"{name}: {', '.join(gone)} already works and isn't in the new file", 2)
+        st.pop("closed", None)
+        st.setdefault("started", time.time())
+        for lane in spec["lanes"]:
+            st["lanes"].setdefault(lane, lane_entry(st, lane))
+        write_kept(known, {**spec, "run": name, "file": str(Path(a.target).resolve())})
+        write_kept(run_dir(name) / "state.json", st)
+    print(f"{name}: {len(spec['lanes'])} lanes" + (" (updated)" if before else "") + f", state in {run_dir(name)}")
+    bare = [l for l, c in spec["lanes"].items() if not c.get("specs") and not c.get("accept") and not c.get("keepOpen")]
+    if bare:
+        print(f"WARNING: no specs and no accept: {', '.join(bare)}. Nothing proves these lanes' work")
+
+
+# ---------------- lanes
+
+def cmd_lane(a):
+    args = list(a.args)
+    if a.action == "start":
+        if len(args) != 2:
+            die("flow lane start <run> <lane>, in the lane's own worktree")
+        name, lane = which_lane(args)
+        tree = toplevel()
+        if same_path(tree, main_checkout()) or is_stage(tree):
+            die("run this in the lane's own worktree", 2)
+        other = bound_lane(tree)
+        if other and other != (name, lane):
+            die(f"this worktree already works on {other[1]} of {other[0]}", 2)
+        e = lane_entry(run_state(name), lane)
+        if e.get("tree") and not same_path(e["tree"], tree) and Path(e["tree"]).exists() and not a.take:
+            die(f"{lane} is worked on in {e['tree']}. Go on there, or take it over with --take (its branch: {e.get('branch')})", 2)
+        branch = git_out(["rev-parse", "--abbrev-ref", "HEAD"], tree)
+        if e["state"] == "planned":
+            set_state(name, lane, "coding", "started")
+        elif e["state"] != "coding":
+            die(f"{lane} is {e['state']}" + (f" ({e.get('reason')}: {e.get('need')})" if e.get("reason") else "")
+                + f": `flow lane retry {name} {lane} --reason ...` opens it again", 2)
+        with lane_edit(name, lane) as e:
+            e.update(tree=str(tree), branch=branch)
+            ids = session_ids()
+            if any(ids.values()):
+                e["session"] = ids
+                e.setdefault("sessions", [])
+                if ids not in e["sessions"]:
+                    e["sessions"].append(ids)
+        journal(name, lane, event="session", tree=str(tree), branch=branch, session=session_ids())
+        lane_card(name, lane)
+        return
+    if a.action == "note":
+        name, lane = which_lane([])
+        text = " ".join(args).strip()
+        if not text:
+            die("flow lane note \"<what is done, what is next>\"")
+        journal(name, lane, event="note", text=text)
+        print(f"noted on {lane}")
+        return
+    status = None
+    if a.action == "report":
+        if not args or args[-1] not in ("ok", "needs_human", "failed"):
+            die("flow lane report [run lane] ok|needs_human|failed --summary \"...\"")
+        status = args.pop()
+    name, lane = which_lane(args)
+    e = lane_entry(run_state(name), lane)
+    if a.action == "show":
+        lane_card(name, lane)
+    elif a.action == "report":
+        if not (a.summary or "").strip():
+            die("a report needs --summary")
+        details = load_json(a.details, {}, strict=True) if a.details else None
+        with lane_edit(name, lane) as e:
+            e["report"] = {"status": status, "summary": a.summary.strip(), "details": details, "at": time.time()}
+        journal(name, lane, event="report", status=status, summary=a.summary.strip())
+        if status == "needs_human" and e["state"] == "coding":
+            set_state(name, lane, "blocked", "needs_human", a.summary.strip())
+        elif status == "failed" and e["state"] in ("coding", "blocked"):
+            set_state(name, lane, "stopped", a.summary.strip())
+        print(f"{lane}: reported {status}")
+    elif a.action in ("stop", "block"):
+        if not (a.reason or "").strip():
+            die(f"flow lane {a.action} needs --reason")
+        if a.action == "stop":
+            set_state(name, lane, "stopped", a.reason.strip())
+        else:
+            if a.reason not in REASONS:
+                die(f"--reason is one of {', '.join(REASONS)}")
+            set_state(name, lane, "blocked", a.reason, a.summary or "")
+        print(f"{lane} is {'stopped' if a.action == 'stop' else 'blocked'}")
+    elif a.action == "retry":
+        if e["state"] not in ("blocked", "stopped", "landed"):
+            die(f"{lane} is {e['state']}: nothing to retry", 2)
+        set_state(name, lane, "coding", f"retry: {a.reason or ''}".strip(), counts={})
+        print(f"{lane} goes on")
+
+
+def changed_files_of(tree):
+    p = run(["git", "status", "--porcelain"], cwd=tree)
+    return [l[3:] for l in p.stdout.splitlines() if l.strip()]
+
+
+def mid_rebase(tree):
+    d = git_out(["rev-parse", "--path-format=absolute", "--git-dir"], tree)
+    return bool(d) and any((Path(d) / x).exists() for x in ("rebase-merge", "rebase-apply"))
+
+
+def clock(t):
+    return time.strftime("%m-%d %H:%M", time.localtime(t)) if t else "-"
+
+
+def line_text(l):
+    """One journal line for people."""
+    head = clock(l["t"])
+    if l.get("event") == "state":
+        return f"{head} {l['old']} -> {l['new']}" + (f": {l['why']}" if l.get("why") else "") + (f" ({l['need']})" if l.get("need") else "")
+    if l.get("event") == "note":
+        return f"{head} note: {l['text']}"
+    if l.get("event") == "report":
+        return f"{head} report {l['status']}: {l['summary']}"
+    if l.get("event") == "session":
+        return f"{head} session in {Path(l['tree']).name} ({l['branch']})"
+    if l.get("event") == "landed":
+        return f"{head} landed {l['from'][:7]}..{l['to'][:7]}"
+    where = f" on {l['slot']}" if l.get("slot") else ""
+    return (f"{head} {l.get('cmd', l.get('event', '?'))}: " + ("ok" if not l.get("code") else f"exit {l['code']}")
+            + f"{where}, {l.get('seconds', 0):.0f}s" + (f", {l['note']}" if l.get("note") else ""))
+
+
+def next_step(name, lane, e, spec):
+    if e["state"] == "planned":
+        return f"not started: a session runs `flow lane start {name} {lane}` in its own worktree"
+    if e["state"] == "blocked":
+        return f"blocked ({e.get('reason')}): {e.get('need') or ''}. `flow lane retry {name} {lane} --reason ...` when solved"
+    if e["state"] == "stopped":
+        return "stopped: its branch stays for review"
+    if e["state"] == "landed":
+        return "landed: nothing left"
+    tree = e.get("tree")
+    if not tree or not Path(tree).exists():
+        return f"its worktree is gone: make one from {e.get('branch')} and `flow lane start {name} {lane}` there"
+    if mid_rebase(tree):
+        return "a rebase is half done there: finish it (`git status`), then go on"
+    waits = open_gates(name, lane, "after")
+    if waits:
+        return f"waits for {', '.join(waits)}: `flow gate --wait` in the background"
+    tests = [l for l in journal_lines(name, lane) if l.get("cmd", "").startswith(("test", "land"))]
+    dirty = changed_files_of(tree)
+    if dirty:
+        return f"go on with the {len(dirty)} uncommitted file(s), commit, `flow test`, then `flow land`"
+    if tests and tests[-1].get("code"):
+        return f"its last `flow {tests[-1]['cmd'][:60]}` failed (exit {tests[-1]['code']}): fix that"
+    ahead = count(tree, "main..HEAD")
+    if not ahead:
+        return "nothing committed yet: build it from its brief"
+    return f"{ahead} commit(s) not on main: finish the acceptance list, `flow test`, then `flow land`"
+
+
+def lane_card(name, lane):
+    """Everything a session needs to start or go on with a lane."""
+    spec, st = run_spec(name), run_state(name)
+    c, e = spec["lanes"][lane], lane_entry(st, lane)
+    print(f"{name} / {lane}: {lane_now(e)}" + (f" ({e.get('reason')}: {e.get('need')})" if e.get("reason") else "")
+          + (f", since {clock(e['since'])}" if e.get("since") else ""))
+    for key, value in (("plan", spec.get("plan")), ("brief", c.get("brief")), ("tasks", c.get("tasks")),
+                       ("decisions", spec.get("decisions")), ("specs", c.get("specs")), ("after", c.get("after")),
+                       ("land after", c.get("landAfter")), ("notes", c.get("notes"))):
+        if value:
+            print(f"  {key}: {value if isinstance(value, str) else ', '.join(map(str, value))}")
+    for item in c.get("accept", []):
+        print(f"  accept: {item}")
+    tree = e.get("tree")
+    if tree:
+        there = Path(tree).exists()
+        print(f"  worktree: {tree}" + ("" if there else " (gone)") + f", branch {e.get('branch')}")
+        if there:
+            dirty = changed_files_of(tree)
+            print(f"  {count(tree, 'main..HEAD')} commit(s) not on main, {len(dirty)} uncommitted file(s)"
+                  + (": " + ", ".join(dirty[:8]) if dirty else ""))
+    if (e.get("session") or {}).get("app"):
+        print(f"  session: {e['session']['app']}")
+    if e.get("report"):
+        print(f"  report: {e['report']['status']}: {e['report']['summary']}")
+    lines = journal_lines(name, lane)
+    notes = [l for l in lines if l.get("event") == "note"][-3:]
+    shown = notes + [l for l in lines if l.get("event") != "note"][-8:]
+    for l in sorted(shown, key=lambda l: l["t"]):
+        print(f"    {line_text(l)}")
+    print(f"  next: {next_step(name, lane, e, spec)}")
+
+
+# ---------------- gates
+
+def open_gates(name, lane, key):
+    """The lanes this one still waits for."""
+    spec, st = run_spec(name), run_state(name)
+    c = spec["lanes"][lane]
+    left = [x for x in gate_lanes(spec, lane, key) if lane_entry(st, x)["state"] not in ("landed", "stopped")]
+    if left and key == "after":
+        if c.get("orAt") and time.time() >= next_time(c["orAt"], st.get("started", 0)):
+            return []
+        if c.get("orQuiet") and all(time.time() - last_sign(name, x, lane_entry(st, x)) > duration(c["orQuiet"])
+                                    for x in left if lane_entry(st, x)["state"] != "planned") and any(
+                                        lane_entry(st, x)["state"] != "planned" for x in left):
+            return []
+    return left
+
+
+def duration(text):
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smh])\s*", str(text))
+    if not m:
+        die(f"{text!r} is no duration like 45m or 2h")
+    return float(m.group(1)) * {"s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+def next_time(text, after):
+    """The first HH:MM after a moment."""
+    h, m = map(int, text.split(":"))
+    t = time.localtime(after)
+    at = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, h, m, 0, 0, 0, -1))
+    return at if at > after else at + 86400
+
+
+def cmd_gate(a):
+    name, lane = which_lane(a.args)
+    key = "landAfter" if a.land else "after"
+    left = open_gates(name, lane, key)
+    if left and a.wait:
+        print(f"{lane} waits for {', '.join(left)}")
+        with lane_doing((name, lane), "gated", ", ".join(left)):
+            end = time.time() + a.timeout * 60 if a.timeout else None
+            while left and not (end and time.time() > end):
+                time.sleep(2)
+                left = open_gates(name, lane, key)
+    if left:
+        print(f"closed: {', '.join(left)} not landed or stopped")
+        sys.exit(3)
+    stopped = [x for x in gate_lanes(run_spec(name), lane, key) if lane_entry(run_state(name), x)["state"] == "stopped"]
+    print(f"open: {lane} may " + ("land" if a.land else "go on") + (f" (stopped without landing: {', '.join(stopped)})" if stopped else ""))
+
+
+# ---------------- the board
+
+def last_sign(name, lane, e):
+    """When a lane last did anything: a journal line, a commit, an edit."""
+    t = e.get("since") or 0
+    path = run_dir(name) / f"{lane}.jsonl"
+    if path.exists():
+        t = max(t, path.stat().st_mtime)
+    tree = e.get("tree")
+    if tree and Path(tree).exists():
+        t = max(t, float(git_out(["log", "-1", "--format=%ct"], tree) or 0))
+        for f in changed_files_of(tree)[:200]:
+            try:
+                t = max(t, (Path(tree) / f.strip('"')).stat().st_mtime)
+            except OSError:
+                pass
+    return t
+
+
+def stuck(name, lane, e, spec):
+    after = spec["lanes"][lane].get("stuckAfter", spec.get("stuckAfter", STUCK_AFTER)) * 60
+    return (lane_now(e) == "coding" and not open_gates(name, lane, "after")
+            and time.time() - last_sign(name, lane, e) > after)
+
+
+def board(name):
+    spec, st = run_spec(name), run_state(name)
+    lanes = []
+    for lane in spec["lanes"]:
+        e = lane_entry(st, lane)
+        gates = open_gates(name, lane, "after") if e["state"] in ("planned", "coding") else []
+        lanes.append({"lane": lane, "state": lane_now(e), "since": e.get("since"), "reason": e.get("reason"),
+                      "need": e.get("need"), "waitsFor": gates, "doing": (e.get("doing") or {}).get("what")
+                      if lane_now(e) != e["state"] else None, "stuck": stuck(name, lane, e, spec),
+                      "branch": e.get("branch"), "tree": e.get("tree"), "session": (e.get("session") or {}).get("app"),
+                      "lastSign": last_sign(name, lane, e), "counts": e.get("counts") or {},
+                      "landed": e.get("landed") or [], "report": e.get("report"),
+                      "accept": spec["lanes"][lane].get("accept", [])})
+    cfg, ls = config(), leases()
+    slots = []
+    for slot in cfg["slots"]:
+        _, _, running, n = slot_report(cfg, slot)
+        lease = ls.get(slot)
+        bad = load_json(SICK, {}).get(slot)
+        slots.append({"slot": slot, "up": running, "connected": bool(n), "sick": bad["error"] if bad else None,
+                      "job": lease["what"] if job_live(lease) else None,
+                      "heldBy": Path(lease["tree"]).name if lease and lease_live(lease) else None})
+    with lease_lock():
+        queued, landing = waiting(), waiting(LAND)
+    health = load_json(HEALTH, None)
+    return {"run": name, "lanes": lanes, "slots": slots, "queue": [f"{e['what']} ({Path(e['tree']).name})" for e in queued],
+            "landing": [Path(e["tree"]).name for e in landing], "health": health,
+            "notice": load_json(NOTICE, None), "quarantine": sorted(quarantine(main_checkout())),
+            "grant": {k: grant()[k] for k in ("max", "until", "said")} if grant() else None}
+
+
+def show_board(b):
+    print(f"run {b['run']}")
+    for l in b["lanes"]:
+        print(f"  {l['lane']}: {l['state']}" + (f" ({l['doing']})" if l["doing"] else "")
+              + (f" {l['reason']}: {l['need']}" if l["reason"] else "")
+              + (f", waits for {', '.join(l['waitsFor'])}" if l["waitsFor"] else "")
+              + (", STUCK" if l["stuck"] else "")
+              + (f", last sign {ago(l['lastSign'])}" if l["lastSign"] and l["state"] not in ("landed", "stopped", "planned") else "")
+              + (f", {l['branch']}" if l["branch"] else "")
+              + (f", report {l['report']['status']}" if l["report"] else ""))
+    for x in b["slots"]:
+        print(f"  slot {x['slot']}: " + ("not up" if not x["up"] else "connected" if x["connected"] else "Studio not connected")
+              + (f", SICK: {x['sick']}" if x["sick"] else "") + (f", {x['heldBy']}" if x["heldBy"] else "")
+              + (f": {x['job']}" if x["job"] else ""))
+    if b["queue"]:
+        print(f"  queue: {', '.join(b['queue'])}")
+    if b["landing"]:
+        print(f"  landing: {', '.join(b['landing'])}")
+    h = b["health"]
+    if h:
+        print(f"  main health at {h['sha'][:7]} ({clock(h['at'])}): " + ("passes" if h["ok"] else f"{len(h['failed'])} failing: "
+              + ", ".join(h["failed"][:5])) + (f"; new since {h['since'][:7]}: {', '.join(h['new'][:5])}" if h.get("new") else ""))
+    if b["quarantine"]:
+        print(f"  quarantine: {len(b['quarantine'])} case(s)")
+    if b["notice"]:
+        print(f"  told the user {clock(b['notice']['at'])}: {b['notice']['msg']}")
+    if b["grant"]:
+        print(f"  sessions may bring up {b['grant']['max']} slot(s) until {clock(b['grant']['until'])}")
+
+
+def one_run(a):
+    if getattr(a, "run", None):
+        run_spec(a.run)
+        return a.run
+    runs = open_runs()
+    bound = bound_lane()
+    if bound:
+        return bound[0]
+    if len(runs) == 1:
+        return runs[0]
+    die("no run is open on this machine" if not runs else f"which run? {', '.join(runs)} (--run)", 2)
+
+
+def board_marks(b):
+    """What an event is: a change in one of these."""
+    marks = {}
+    for l in b["lanes"]:
+        state = l["state"] if l["state"] in ("blocked", "landed", "stopped") else "working"
+        marks[f"lane {l['lane']}"] = state + (f" {l['reason']}: {l['need']}" if l["reason"] else "") + (" STUCK" if l["stuck"] else "")
+        if l["landed"]:
+            marks[f"landing of {l['lane']}"] = l["landed"][-1]["to"]
+        if l["report"]:
+            marks[f"report of {l['lane']}"] = f"{l['report']['status']}: {l['report']['summary']}"
+    for x in b["slots"]:
+        marks[f"slot {x['slot']}"] = "sick: " + x["sick"] if x["sick"] else "ok"
+    marks["health"] = ", ".join(b["health"]["failed"]) if b["health"] else ""
+    marks["notice"] = b["notice"]["msg"] if b["notice"] else ""
+    return marks
+
+
+def cmd_board(a):
+    name = one_run(a)
+    b = board(name)
+    if a.wait_event:
+        path = run_dir(name) / "seen.json"  # what the coordinator was told: survives the session
+        end = time.time() + a.timeout * 60
+        while True:
+            marks = board_marks(b)
+            seen = load_kept(path)
+            if seen is None:
+                seen = {k: v for k, v in marks.items() if v in ("working", "ok", "")}
+            new = [k for k in marks if marks[k] != seen.get(k, "" if not k.startswith(("lane", "slot")) else "working" if k.startswith("lane") else "ok")]
+            if new or time.time() > end:
+                write_kept(path, marks)
+                print("event: " + "; ".join(f"{k} {marks[k]}".strip() for k in new) if new else
+                      f"no event in {a.timeout:g} min")
+                break
+            time.sleep(5)
+            b = board(name)
+    if a.json:
+        sys.stdout.write(json.dumps(b) + "\n")
+    else:
+        show_board(b)
+
+
+def cmd_why(a):
+    name, lane = which_lane(a.args)
+    lines = journal_lines(name, lane)
+    if not lines:
+        print(f"{lane} has done nothing yet")
+    for l in lines:
+        print(line_text(l))
+
+
+def cmd_report(a):
+    """The run's record as Markdown, from the journals."""
+    name = a.run_pos or one_run(a)
+    spec, st = run_spec(name), run_state(name)
+    out = [f"# {name}", "", f"Started {clock(st.get('started'))}."]
+    use = {}
+    for lane in spec["lanes"]:
+        e, lines = lane_entry(st, lane), journal_lines(name, lane)
+        out += ["", f"## {lane}: {lane_now(e)}" + (f" ({e.get('reason')}: {e.get('need')})" if e.get("reason") else ""), ""]
+        studio = sum(l.get("seconds") or 0 for l in lines if l.get("slot"))
+        gated = sum(l.get("seconds") or 0 for l in lines if str(l.get("cmd", "")).startswith("gate"))
+        tests = [l for l in lines if str(l.get("cmd", "")).startswith("test")]
+        for l in lines:
+            if l.get("slot"):
+                use[l["slot"]] = use.get(l["slot"], 0) + (l.get("seconds") or 0)
+        out.append(f"- Studio jobs {studio / 60:.0f} min, waiting at gates {gated / 60:.0f} min, "
+                   f"{len(tests)} test runs ({sum(bool(l.get('code')) for l in tests)} red), "
+                   f"{len(e.get('landed') or [])} landing(s)")
+        if e.get("report"):
+            out.append(f"- Report: {e['report']['status']}: {e['report']['summary']}")
+        out += [f"- {line_text(l)}" for l in lines]
+    out += ["", "## Slots", ""] + [f"- {x}: {t / 60:.0f} min of jobs" for x, t in sorted(use.items())]
+    text = "\n".join(out) + "\n"
+    if a.out:
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.out).write_text(text, encoding="utf-8")
+        print(f"wrote {a.out}")
+    else:
+        flowui.builtins.print(text)
+
+
+# ---------------- landing
+
+def dirty_files(tree):
+    p = run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=tree)
+    return [l[3:] for l in p.stdout.splitlines() if l.strip()]
+
+
+def head(tree, ref="HEAD"):
+    return git_out(["rev-parse", "--verify", "--quiet", ref], tree)
+
+
+def refresh_main(main):
+    """Local main, clean and not behind origin. Returns False when origin can't be reached."""
+    branch = git_out(["rev-parse", "--abbrev-ref", "HEAD"], main)
+    if branch != "main":
+        die(f"the main checkout is on {branch!r}, not main: {main}", 2)
+    dirty = dirty_files(main)
+    if dirty:
+        die(f"the main checkout has uncommitted changes ({', '.join(dirty[:5])}): {main}", 2)
+    if not git_out(["remote"], main):
+        return False
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    try:
+        ok = subprocess.run(["git", "fetch", "--quiet", "origin", "main"], cwd=main, capture_output=True, timeout=60,
+                            env=env, creationflags=NO_WINDOW).returncode == 0
+    except subprocess.TimeoutExpired:
+        ok = False
     if not ok:
-        sys.exit(5 if stale else 1)
+        print("WARNING: couldn't fetch origin: landing on local main, the next landing pushes it")
+        return False
+    if count(main, "main..origin/main"):
+        p = run(["git", "merge", "--ff-only", "origin/main"], cwd=main)
+        if p.returncode != 0:
+            die(f"local main and origin/main went apart; that needs a person: {main}", 2)
+    return True
+
+
+def rebase_on_main(tree):
+    """Rebase onto local main. Blink's generated files are made again, never merged. Returns the conflicting files,
+    with the rebase undone."""
+    p = run(["git", "rebase", "main"], cwd=tree)
+    outs = set()
+    if (tree / "network.blink").exists():
+        outs = {os.path.relpath(o, tree).replace("\\", "/") for o in blink_outputs(tree)}
+    for _ in range(200):
+        if p.returncode == 0:
+            return []
+        files = [l for l in git_out(["diff", "--name-only", "--diff-filter=U"], tree).splitlines() if l]
+        if not files or set(files) - outs:
+            run(["git", "rebase", "--abort"], cwd=tree)
+            return files or [(p.stdout + p.stderr).strip()[-300:]]
+        regen_blink(tree)
+        run(["git", "add", "--", *files], cwd=tree)
+        p = run(["git", "-c", "core.editor=true", "rebase", "--continue"], cwd=tree)
+    run(["git", "rebase", "--abort"], cwd=tree)
+    return ["the rebase doesn't end"]
+
+
+@contextlib.contextmanager
+def landing_turn(tree):
+    """One landing at a time, in order of arrival. A dead one's turn is over."""
+    pid = os.getpid()
+    path = LAND / f"{time.time_ns():020d}-{pid}.json"
+    me = {"id": os.urandom(4).hex(), "tree": str(tree), "pid": pid, "started": proc_start(pid), "at": time.time()}
+    write_json(path, me)
+    shown = None
+    try:
+        while True:
+            with lease_lock():
+                line = [e["id"] for e in waiting(LAND)]
+            pos = line.index(me["id"]) if me["id"] in line else 0
+            if pos == 0:
+                break
+            if pos != shown:
+                print(f"waiting to land: number {pos} in the queue")
+                shown = pos
+            time.sleep(1)
+        yield
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def cmd_land(a):
+    tree, main = toplevel(), main_checkout()
+    if same_path(tree, main) or is_stage(tree):
+        die("run this in the worktree whose branch should land", 2)
+    bound = bound_lane(tree)
+    lane = run_spec(bound[0])["lanes"][bound[1]] if bound else {}
+    if bound:
+        e = lane_entry(run_state(bound[0]), bound[1])
+        if e["state"] not in ("coding",):
+            die(f"{bound[1]} is {e['state']}" + (f" ({e.get('reason')}: {e.get('need')})" if e.get("reason") else "")
+                + ": nothing lands from it", 2)
+        left = open_gates(*bound, "landAfter") + open_gates(*bound, "after")
+        if left:
+            die(f"{bound[1]} lands only after {', '.join(left)}: `flow gate --land --wait` first", 3)
+    if mid_rebase(tree):
+        die("a rebase is half done here: finish it or `git rebase --abort`, then land", 2)
+    dirty = changed_files_of(tree)  # new files too: a lane that forgot `git add` would land nothing
+    if dirty:
+        die(f"commit (or remove) first: {', '.join(dirty[:8])}", 2)
+    specs = a.spec or lane.get("specs") or []
+    if bound and not specs and not lane.get("accept") and not lane.get("keepOpen"):
+        print(f"WARNING: {bound[1]} has no specs and no accept: nothing proves its work")
+    with lane_doing(bound, "landing", "waiting to land"), landing_turn(tree):
+        for attempt in (1, 2, 3):
+            online = refresh_main(main)
+            base = head(main)
+            if not count(tree, "main..HEAD"):
+                print("every commit of this branch is already on main")
+                break
+            conflicts = rebase_on_main(tree)
+            if conflicts:
+                if bound:
+                    counted(*bound, "conflicts")
+                die(f"rebasing onto main conflicts in {', '.join(conflicts)}. Nothing changed. Run `git rebase main`, "
+                    "fix them, `git rebase --continue`, then land again.", 2)
+            if not count(tree, "main..HEAD"):
+                print("every commit of this branch is already on main")
+                break
+            land_checks(a, tree, bound, specs)
+            if head(main) != base or (online and head(main, "refs/remotes/origin/main") not in ("", base)
+                                      and count(main, "main..origin/main")):
+                print("main moved while this was checked: once more")
+                continue
+            to = head(tree)
+            p = run(["git", "merge", "--ff-only", to], cwd=main)
+            if p.returncode != 0:
+                die(f"couldn't move main to {to[:7]}: {(p.stdout + p.stderr).strip()[-400:]}", 2)
+            pushed = push_main(main, base) if online else None
+            if pushed is False:
+                print("origin/main moved while this landed: once more")
+                continue
+            print(f"landed {base[:7]}..{to[:7]} on main" + (" and pushed" if pushed else " (NOT pushed)"))
+            LAST["note"] = f"{base[:7]}..{to[:7]}"
+            if bound:
+                with lane_edit(*bound) as e:
+                    e.setdefault("landed", []).append({"from": base, "to": to, "at": time.time(), "pushed": bool(pushed)})
+                journal(*bound, event="landed", **{"from": base, "to": to}, pushed=bool(pushed))
+            break
+        else:
+            die("main kept moving: try again", 3)
+        if bound:
+            for what in LIMITS:
+                counted(*bound, what, add=False)
+    if bound and not lane.get("keepOpen") and not a.keep_open:
+        set_state(*bound, "landed", "landed")
+    h = load_json(HEALTH, None)
+    if not h or h["sha"] != head(main):
+        keepers = bound and any(c.get("health") or c.get("keepOpen") for c in run_spec(bound[0])["lanes"].values())
+        print("main's health isn't measured yet at this commit" + (": the keeper's `flow health --watch` does it" if keepers
+              else ": run `flow health` (DevTest all on main) in the background"))
+
+
+def land_checks(a, tree, bound, specs):
+    """The project's checks and the lane's own specs on the rebased code. Dies when something fails."""
+    def failed(what):
+        if bound:
+            counted(*bound, "landFails")
+        die(f"not landed: {what}", 1)
+
+    checks = project()["land"]["checks"] + (run_spec(bound[0]).get("checks", []) if bound else [])
+    for cmd in dict.fromkeys(checks):
+        print(f"check: {cmd}")
+        with busy(cmd):
+            p = subprocess.run(cmd, cwd=tree, shell=True, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", creationflags=NO_WINDOW)
+        if p.returncode != 0:
+            print((p.stdout + p.stderr).strip()[-4000:])
+            failed(f"`{cmd}` failed")
+    left = dirty_files(tree)
+    outs = {os.path.relpath(o, tree).replace("\\", "/") for o in blink_outputs(tree)} if (tree / "network.blink").exists() else set()
+    if left and not set(left) - outs:  # the schema and main's merged cleanly, the generated files must match it
+        run(["git", "commit", "-q", "-m", "regenerate networking", "--", *left], cwd=tree, check=True)
+    elif left:
+        failed(f"the checks changed {', '.join(left[:5])}")
+    if specs and not a.no_studio:
+        print(f"specs: {', '.join(specs)}")
+        job = argparse.Namespace(targets=list(specs), repeat=1, keep_play=False, timeout=None, slot=a.slot,
+                                 no_wait=False, json=False)
+        got = run_tests(job, "flow land " + " ".join(specs), src=tree, first=True)
+        show_tests(job, got)
+        if not got["ok"]:
+            failed("its specs fail on the rebased code")
+
+
+def push_main(main, base):
+    """Push local main. True: pushed. None: origin can't be reached, main stays ahead. False: origin moved, main is
+    back at base."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    out = ""
+    for pause in (0, 5, 20):
+        time.sleep(pause)
+        try:
+            p = subprocess.run(["git", "push", "--quiet", "origin", "main"], cwd=main, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=300, env=env, creationflags=NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            out = "timed out"
+            continue
+        if p.returncode == 0:
+            return True
+        out = (p.stdout + p.stderr).strip()
+        run(["git", "fetch", "--quiet", "origin", "main"], cwd=main)
+        if count(main, "main..origin/main"):
+            run(["git", "reset", "--quiet", "--keep", base], cwd=main, check=True)  # only undoes this fast-forward
+            return False
+    print(f"WARNING: main isn't pushed ({out[-300:]}); the next landing pushes it, or `git push origin main`")
+    return None
+
+
+# ---------------- main's health
+
+def cmd_health(a):
+    """DevTest all on main, in its own worktree. Remembers the result and which landing a new failure came with."""
+    main = main_checkout()
+    tree = main / ".claude" / "worktrees" / "flow-main-health"
+    while True:
+        sha, last = head(main, "main"), load_json(HEALTH, None)
+        if last and last["sha"] == sha and not a.force:
+            if not a.watch:
+                show_health(last)
+                sys.exit(0 if last["ok"] else 1)
+            time.sleep(10)
+            continue
+        if not tree.exists():
+            run(["git", "worktree", "prune"], cwd=main)
+            run(["git", "worktree", "add", "--quiet", "--force", "--detach", str(tree), sha], cwd=main, check=True)
+        run(["git", "checkout", "--quiet", "--force", "--detach", sha], cwd=tree, check=True)
+        job = argparse.Namespace(targets=a.targets or ["all"], repeat=1, keep_play=False, timeout=None, slot=a.slot,
+                                 no_wait=False, json=False)
+        got = run_tests(job, "flow health", src=tree, first=True)
+        failed = sorted(got["failed"]) + got["errors"]
+        before = set((last or {}).get("failed", []))
+        data = {"sha": sha, "since": last["sha"] if last else sha, "at": time.time(), "ok": got["ok"], "failed": failed,
+                "new": [x for x in failed if x not in before] if last else [], "quarantined": sorted(got["quarantined"]),
+                "file": got["file"]}
+        write_json(HEALTH, data)
+        show_tests(job, got)
+        show_health(data)
+        a.force = False
+        LAST["note"] = "passes" if got["ok"] else f"{len(failed)} failing"
+        if data["new"] or not a.watch:
+            sys.exit(0 if got["ok"] else 1)
+
+
+def show_health(h):
+    print(f"main {h['sha'][:7]}: " + ("passes" if h["ok"] else f"{len(h['failed'])} failing: {', '.join(h['failed'])}"))
+    if h.get("new"):
+        print(f"new since {h['since'][:7]}: {', '.join(h['new'])}. Landed since: `git log --oneline {h['since'][:7]}..{h['sha'][:7]}`")
+
+
+# ---------------- after a restart
+
+def clean_locks():
+    """Lock files a power cut left: git's and flow's, only ones older than this start of the machine."""
+    up, gone = booted(), []
+    folders = [Path(git_out(["rev-parse", "--path-format=absolute", "--git-common-dir"]))]
+    folders += list((folders[0] / "worktrees").glob("*")) if (folders[0] / "worktrees").exists() else []
+    for d in folders:
+        for path in [d / "index.lock", d / "HEAD.lock", *d.glob("refs/heads/**/*.lock")]:
+            try:
+                if path.stat().st_mtime < up:
+                    path.unlink()
+                    gone.append(str(path))
+            except OSError:
+                pass
+    return gone
+
+
+def cmd_resume(a):
+    """What to do after a restart of the machine, the app or a session: everything from files."""
+    for path in clean_locks():
+        print(f"removed a lock a crash left: {path}")
+    bound = bound_lane()
+    cfg = config()
+    down = [x for x in (grant() or {}).get("slots", list(cfg["slots"])) if not slot_report(cfg, x)[3]]
+    if down and grant():
+        for slot in bring_back():
+            print(f"{slot} is back")
+        down = [x for x in grant()["slots"] if not slot_report(cfg, x)[3]] if grant() else down
+    if down:
+        print(f"not connected: {', '.join(down)}" + ("" if grant() else
+              " (no grant: the user runs `flow up " + " ".join(down) + "`, or says sessions may: `flow allow up --said ...`)"))
+    main = main_checkout()
+    if git_out(["remote"], main) and count(main, "origin/main..main"):
+        print(f"local main has {count(main, 'origin/main..main')} commit(s) that aren't pushed: `git -C \"{main}\" push origin main`")
+    if bound and not a.all:
+        with lane_edit(*bound) as e:
+            ids = session_ids()
+            if any(ids.values()):
+                e["session"] = ids
+                if ids not in e.setdefault("sessions", []):
+                    e["sessions"].append(ids)
+        lane_card(*bound)
+        return
+    names = [a.run] if a.run else open_runs()
+    if not names:
+        print("no run is open on this machine")
+    for name in names:
+        show_board(board(name))
+        spec, st = run_spec(name), run_state(name)
+        print("to go on:")
+        for lane in spec["lanes"]:
+            e = lane_entry(st, lane)
+            if e["state"] in ("landed", "stopped"):
+                continue
+            who = (e.get("session") or {}).get("app")
+            print(f"  {lane}: " + (f"session {who}" if who else "no session") + (f", {e['tree']}" if e.get("tree") else ""))
+            print(f"    {next_step(name, lane, e, spec)}")
 
 
 def cmd_studio(a):
@@ -3691,9 +5117,18 @@ def project_commands():
 
 # commands that run or look at Rojo servers (Windows only for now) and need the repo's slot state
 SERVER_CMDS = {"up", "down", "restart", "update", "status", "doctor", "where", "wait", "push", "stamp", "release",
-               "ports", "slot", "register", "prune", "verify", "open", "log", "port", "luau", "test", "studio"}
+               "ports", "slot", "register", "prune", "verify", "open", "log", "port", "luau", "test", "studio", "shot",
+               "clip", "console", "allow", "run", "lane", "gate", "land", "board", "why", "report", "health", "resume"}
 # commands after which this machine's old slots are saved in flow.json (never from an agent)
 ADOPT_CMDS = {"up", "slot", "status", "ports", "register", "restart", "update", "down", "open"}
+
+
+def log_lane(cmd, code, began):
+    """What a lane's session just ran, in the lane's journal."""
+    bound = bound_lane()
+    if bound:
+        journal(*bound, cmd=" ".join(sys.argv[sys.argv.index(cmd):])[:200], code=code,
+                seconds=round(time.time() - began, 1), **LAST)
 
 
 def main():
@@ -3813,9 +5248,82 @@ def main():
     s.add_argument("targets", nargs="+", metavar="target", help="Spec, \"Spec.case name\" or all")
     s.add_argument("--repeat", type=int, default=1, help="run the targets this many times, report passes per case")
     s.add_argument("--keep-play", action="store_true", help="leave play running and hold the slot")
-    s.add_argument("--timeout", type=float, help="seconds one target may run (default 900, flow.json devtest.timeout)")
+    s.add_argument("--timeout", type=float, help="seconds without progress (default 300, flow.json devtest.timeout)")
     job_options(s)
     s.set_defaults(fn=cmd_test)
+    for name, fn, text in (("shot", cmd_shot, "a screenshot of play with this worktree's code, saved in clips/"),
+                           ("clip", cmd_clip, "a video of play with this worktree's code, saved in clips/")):
+        s = sub.add_parser(name, help=text)
+        s.add_argument("name", help="the file's name")
+        s.add_argument("--setup", help="a Luau file run on the Client first (camera, overlay)")
+        s.add_argument("--seconds", type=float, default=0, help="how long to record (default 10 without --with), or to "
+                       "wait before the screenshot")
+        if name == "clip":
+            s.add_argument("--with", dest="with_", metavar="Spec.case", help="record while this DevTest target runs")
+            s.add_argument("--timeout", type=float, help="seconds the target may go without progress")
+        job_options(s)
+        s.set_defaults(fn=fn)
+    s = sub.add_parser("console", help="errors and warnings of a slot that is in play")
+    slot_option(s)
+    s.add_argument("--errors", action="store_true", help="errors only")
+    s.add_argument("--json", action="store_true", help="machine-readable")
+    s.set_defaults(fn=cmd_console)
+    s = sub.add_parser("allow", help="`flow allow up`: sessions may bring slots up, when the user said so")
+    s.add_argument("what", nargs="?", choices=["up"])
+    s.add_argument("--max", type=int, default=2, help="slots at once (default 2)")
+    s.add_argument("--hours", type=float, default=12, help="for how long (default 12)")
+    s.add_argument("--said", help="the user's own words, quoted")
+    s.add_argument("--slots", nargs="*", default=[], help="which slots (default: the ones that run now, else all)")
+    s.add_argument("--off", action="store_true", help="end it")
+    s.set_defaults(fn=cmd_allow)
+    s = sub.add_parser("run", help="parallel runs: start <run file>, list, close <run>")
+    s.add_argument("action", choices=["start", "list", "close"])
+    s.add_argument("target", nargs="?", help="the run file, or the run to close")
+    s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("lane", help="a run's lane: start <run> <lane>, note, report ok|needs_human|failed, stop, block, "
+                       "retry, show")
+    s.add_argument("action", choices=["start", "note", "report", "stop", "block", "retry", "show"])
+    s.add_argument("args", nargs="*")
+    s.add_argument("--take", action="store_true", help="start: take the lane over from another worktree")
+    s.add_argument("--summary", help="report: what happened, in a line or two; block: what it needs")
+    s.add_argument("--details", help="report: a JSON file")
+    s.add_argument("--reason", help="stop, block, retry: why")
+    s.set_defaults(fn=cmd_lane)
+    s = sub.add_parser("gate", help="may this lane go on (or land)? exit 3 while it can't")
+    s.add_argument("args", nargs="*", metavar="run lane", help="default: this worktree's lane")
+    s.add_argument("--wait", action="store_true", help="return when it may")
+    s.add_argument("--land", action="store_true", help="the landing gate (landAfter)")
+    s.add_argument("--timeout", type=float, help="minutes to wait at most")
+    s.set_defaults(fn=cmd_gate)
+    s = sub.add_parser("land", help="land this branch on main: rebase, checks, its specs, push; one landing at a time")
+    s.add_argument("--spec", nargs="*", help="DevTest specs to run (default: the lane's)")
+    s.add_argument("--slot", help="run the specs in this slot")
+    s.add_argument("--no-studio", action="store_true", help="skip the specs (the user said so)")
+    s.add_argument("--keep-open", action="store_true", help="the lane goes on afterwards")
+    s.set_defaults(fn=cmd_land)
+    s = sub.add_parser("board", help="a run at a glance: lanes, slots, queues, main's health")
+    s.add_argument("--run")
+    s.add_argument("--wait-event", action="store_true", help="return when something needs judgment (for coordinators)")
+    s.add_argument("--timeout", type=float, default=30, help="minutes --wait-event waits at most (default 30)")
+    s.add_argument("--json", action="store_true", help="machine-readable")
+    s.set_defaults(fn=cmd_board)
+    s = sub.add_parser("why", help="a lane's history")
+    s.add_argument("args", nargs="*", metavar="run lane")
+    s.set_defaults(fn=cmd_why)
+    s = sub.add_parser("report", help="a run's record as Markdown")
+    s.add_argument("run_pos", nargs="?", metavar="run")
+    s.add_argument("--out", help="write it to this file")
+    s.set_defaults(fn=cmd_report)
+    s = sub.add_parser("health", help="DevTest all on main; remembers new failures and the landings before them")
+    s.add_argument("targets", nargs="*", help="instead of all")
+    s.add_argument("--watch", action="store_true", help="after every landing, until something new fails (the keeper's)")
+    s.add_argument("--force", action="store_true", help="also when this commit was measured")
+    s.add_argument("--slot")
+    s.set_defaults(fn=cmd_health)
+    s = sub.add_parser("resume", help="after a restart: bring slots back (when allowed), say where every lane is")
+    s.add_argument("--run")
+    s.add_argument("--all", action="store_true", help="the whole run, also from a lane's worktree")
+    s.set_defaults(fn=cmd_resume)
     s = sub.add_parser("studio", help="`flow studio check`: which Studios flow can reach, and how")
     s.add_argument("action", choices=["check"])
     slot_option(s)
@@ -3844,7 +5352,18 @@ def main():
         migrate()
         if a.cmd in ADOPT_CMDS:
             adopt_slots()
-    a.fn(a)
+    began, code = time.time(), 0
+    try:
+        a.fn(a)
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else int(bool(e.code))
+        raise
+    except BaseException:
+        code = 130
+        raise
+    finally:
+        if a.cmd in JOURNALED and _COMMON:
+            log_lane(a.cmd, code, began)
     if a.cmd not in ("port", "pin") and not getattr(a, "json", False):
         update_notice()
 

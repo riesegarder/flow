@@ -59,7 +59,7 @@ def test_two_run_at_once_and_the_third_waits(world):
     world.until(lambda: sum("job" in l for l in world.state("leases.json").values()) == 2)
     third = world.start(trees[2], "luau", "-e", "return 9", "--json")
     world.until(lambda: len(world.queue()) == 1)
-    outs = [p.communicate(timeout=60) for p in [*first, third]]
+    outs = [p.communicate(timeout=240) for p in [*first, third]]
     assert [p.returncode for p in [*first, third]] == [0, 0, 0], outs
     assert {json.loads(o[0])["slot"] for o in outs[:2]} == {"s1", "s2"}
     assert "number 1 in the queue" in outs[2][1]
@@ -72,7 +72,7 @@ def test_no_wait_exits_3(world):
     world.until(lambda: world.state("leases.json").get("s1", {}).get("job"))
     rc, _, err = luau(world, world.session("b"), "--no-wait")
     assert rc == 3 and "busy" in err and world.queue() == []
-    assert p.wait(60) == 0
+    assert p.wait(240) == 0
 
 
 def test_a_killed_job_frees_its_slot(world):
@@ -114,7 +114,7 @@ def test_push_waits_for_the_own_job(world):
     world.until(lambda: world.state("leases.json")["s1"].get("job"))
     rc, _, err = world.flow(tree, "push")
     assert rc == 3 and "under the job" in err
-    assert p.wait(60) == 0 and world.flow(tree, "push")[0] == 0
+    assert p.wait(240) == 0 and world.flow(tree, "push")[0] == 0
 
 
 def test_nothing_served_exits_4(world):
@@ -183,7 +183,7 @@ def test_a_busy_studio_is_waited_out(world):
 def test_a_stale_stamp_exits_5(world):
     for slot in world.PLACES:
         world.studio(slot, stamp=str(world.root / "elsewhere.txt"))
-    rc, _, err = world.flow(world.session("a"), "luau", "-e", "return 5", timeout=90)
+    rc, _, err = world.flow(world.session("a"), "luau", "-e", "return 5")
     assert rc == 5 and "Test nothing" in err
 
 
@@ -259,7 +259,7 @@ def test_the_session_that_holds_a_slot_can_use_its_own_play(world):
 # ------------------------------------------------------------- flow test
 
 def devtest(world, tree, *args, **env):
-    rc, out, err = world.flow(tree, "test", *args, "--json", timeout=90, **env)
+    rc, out, err = world.flow(tree, "test", *args, "--json", **env)
     return rc, json.loads(out) if out.strip() else None, err
 
 
@@ -275,7 +275,7 @@ def test_devtest_passes_and_stops_play(world):
 
 
 def test_devtest_failure_exits_1(world):
-    rc, out, err = world.flow(world.session("a"), "test", "Good", "Bad", timeout=90)
+    rc, out, err = world.flow(world.session("a"), "test", "Good", "Bad")
     assert rc == 1 and "FAIL Bad.fails" in out and "at line 3" in out and "FAILED: 2 case(s) passed, 1 failed" in out, err
     assert "boom in Gun" in out and {s["mode"] for s in world.studios().values()} == {"Edit"}
 
@@ -306,13 +306,13 @@ def test_devtest_stale_exits_5(world):
 def test_devtest_not_ready_shows_the_console(world):
     for slot in world.PLACES:
         world.studio(slot, noready=True)
-    rc, out, err = world.flow(world.session("a"), "test", "Good", timeout=90)
+    rc, out, err = world.flow(world.session("a"), "test", "Good")
     assert rc == 1 and "isn't ready" in err and "boom in Gun" in out
     assert {s["mode"] for s in world.studios().values()} == {"Edit"} and world.state("leases.json") == {}
 
 
 def test_devtest_timeout_exits_3_and_names_the_case(world):
-    rc, _, err = world.flow(world.session("a"), "test", "Slow.long", "--timeout", "3", timeout=90)
+    rc, _, err = world.flow(world.session("a"), "test", "Slow.long", "--timeout", "3")
     assert rc == 3 and "Slow.long" in err and {s["mode"] for s in world.studios().values()} == {"Edit"}
 
 

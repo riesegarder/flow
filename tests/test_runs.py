@@ -1,0 +1,451 @@
+"""Sick slots, the grant, runs, landing and recovery: flow's real commands in throwaway repos with a fake Studio."""
+import json
+import os
+import subprocess
+import time
+
+import pytest
+from conftest import NO_WINDOW, git
+
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="the server commands are Windows only")
+
+RUN = {"run": "r1", "plan": "docs/plan.md", "lanes": {
+    "keeper": {"keepOpen": True},
+    "one": {"specs": ["Good"], "accept": ["it works"]},
+    "two": {"after": ["one"], "specs": ["Good"]},
+    "three": {"landAfter": ["one"], "accept": ["x"]},
+    "review": {"after": ["*"], "accept": ["y"]}}}
+
+
+def out_of(*cmd, cwd):
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, creationflags=NO_WINDOW).stdout.strip()
+
+
+def commit(tree, name, text="return 1\n"):
+    (tree / name).write_text(text)
+    git(tree, "add", "-A")
+    git(tree, "commit", "-qm", name)
+
+
+def settings(world, **more):
+    path = world.main / "flow.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **more}))
+    git(world.main, "commit", "-qam", "settings")
+
+
+def origin(world):
+    bare = world.root / "origin.git"
+    git(world.root, "init", "-q", "--bare", "-b", "main", str(bare))
+    git(world.main, "remote", "add", "origin", str(bare))
+    git(world.main, "push", "-q", "-u", "origin", "main")
+    return bare
+
+
+def start_run(world, spec=RUN):
+    path = world.root / "r1.json"
+    path.write_text(json.dumps(spec))
+    rc, out, err = world.flow(world.main, "run", "start", str(path))
+    assert rc == 0, out + err
+
+
+def lane(world, name, tree=None):
+    tree = tree or world.session(name)
+    rc, out, err = world.flow(tree, "lane", "start", "r1", name)
+    assert rc == 0, out + err
+    return tree
+
+
+def entry(world, name):
+    return world.state("runs/r1/state.json")["lanes"][name]
+
+
+def board(world):
+    return json.loads(world.flow(world.main, "board", "--json")[1])
+
+
+# ------------------------------------------------------------- slots flow can't get into
+
+def test_a_job_leaves_a_sick_slot_and_nobody_is_told(world):
+    data = world.studios()
+    data.pop("id-s1")
+    world.studios(data)
+    rc, out, err = world.flow(world.session("a"), "luau", "-e", "return 5", "--json", FLOW_NOTICE_AFTER="0.5")
+    assert rc == 0 and json.loads(out)["slot"] == "s2", err
+    assert "s1" in world.state("sick.json") and world.drove("notices") == [] and world.state("leases.json") == {}
+
+
+def test_no_way_in_is_told_once_and_the_way_back_too(world):
+    data = world.studios()
+    world.studios({})
+    for n in ("a", "b"):
+        rc, _, err = world.flow(world.session(n), "luau", "-e", "return 5", FLOW_NOTICE_AFTER="1")
+        assert rc == 4 and "no open Studio" in err
+    assert len(world.drove("notices")) == 1 and "s1" in world.drove("notices")[0]
+    world.studios(data)
+    rc, _, err = world.flow(world.session("c"), "luau", "-e", "return 5", DRIVE_BACKOFF="0.1", FLOW_GIVE_UP_AFTER="90")
+    assert rc == 0, err
+    assert len(world.drove("notices")) == 2 and "reachable again" in world.drove("notices")[1]
+    assert not (world.main / ".git/flow/notice.json").exists()
+
+
+def test_a_job_for_one_slot_waits_until_it_answers(world):
+    data = world.studios()
+    world.studios({k: v for k, v in data.items() if k != "id-s1"})
+    p = world.start(world.session("a"), "luau", "-e", "return 5", "--slot", "s1", "--json", DRIVE_BACKOFF="0.5",
+                    FLOW_GIVE_UP_AFTER="60")
+    world.until(lambda: "s1" in world.state("sick.json"))
+    world.studios(data)
+    out, err = p.communicate(timeout=240)
+    assert p.returncode == 0 and json.loads(out)["slot"] == "s1", err
+    assert world.state("sick.json") == {}
+
+
+def test_agents_bring_slots_up_only_when_allowed(world):
+    world.close("s1")
+    world.close("s2")
+    tree = world.session("a")
+    rc, _, err = world.flow(tree, "up", "s1", "--quiet")
+    assert rc == 4 and "flow allow up" in err
+    assert world.flow(tree, "allow", "up")[0] == 1  # no words of the user's
+    rc, out, err = world.flow(tree, "allow", "up", "--max", "1", "--said", "yes, flow up is ok")
+    assert rc == 0 and "1 of s1, s2" in out, err
+    assert world.flow(tree, "up", "s1", "--quiet", "--no-open")[0] == 0
+    assert world.drove("up") == ["s1"]
+    world.connect("s1")
+    rc, _, err = world.flow(tree, "up", "s2", "--quiet", "--no-open")
+    assert rc == 3 and "allowed 1" in err
+    rc, _, err = world.flow(tree, "up", "s1", "--quiet")
+    assert rc == 2 and "already up" in err
+    assert world.flow(tree, "down", "s1")[0] == 4
+    assert world.flow(tree, "allow", "--off")[0] == 0
+    assert world.flow(tree, "up", "s2", "--quiet")[0] == 4
+
+
+def test_a_job_brings_a_slot_back_when_allowed(world):
+    tree = world.session("a")
+    assert world.flow(tree, "allow", "up", "--max", "1", "--said", "go ahead")[0] == 0
+    world.close("s1")
+    world.close("s2")
+    rc, out, err = world.flow(tree, "luau", "-e", "return 5", "--json")
+    assert rc == 0 and json.loads(out)["slot"] == "s1", err
+    assert world.drove("opened") == ["s1"]
+
+
+def test_a_place_that_keeps_closing_isnt_reopened_forever(world):
+    tree = world.session("a")
+    assert world.flow(tree, "allow", "up", "--max", "1", "--said", "go ahead")[0] == 0
+    for _ in range(4):
+        world.close("s1") if "id-s1" in world.studios() else None
+        world.close("s2") if "id-s2" in world.studios() else None
+        world.flow(tree, "luau", "-e", "return 5", "--slot", "s1")
+    assert world.drove("opened") == ["s1"] * 3
+
+
+def test_an_expired_grant_allows_nothing(world):
+    world.close("s1")
+    world.write_state("grant.json", {"max": 2, "until": time.time() - 1, "said": "x", "slots": ["s1"], "used": []})
+    assert world.flow(world.session("a"), "up", "s1", "--quiet")[0] == 4
+
+
+# ------------------------------------------------------------- lanes and gates
+
+def test_a_run_file_is_checked(world):
+    for bad in ({"lanes": {}}, {"lanes": {"a": {"after": ["b"]}}},
+                {"lanes": {"a": {"after": ["b"]}, "b": {"after": ["a"]}}}, {"lanes": {"a": {"limits": {"nope": 1}}}}):
+        path = world.root / "bad.json"
+        path.write_text(json.dumps(bad))
+        assert world.flow(world.main, "run", "start", str(path))[0] == 1
+
+
+def test_gates_open_when_the_lane_before_landed(world):
+    start_run(world)
+    one, two = lane(world, "one"), lane(world, "two")
+    rc, out, _ = world.flow(two, "gate")
+    assert rc == 3 and "one" in out
+    p = world.start(two, "gate", "--wait")
+    world.until(lambda: {l["lane"]: l["state"] for l in board(world)["lanes"]}["two"] == "gated")
+    commit(one, "one.luau")
+    rc, out, err = world.flow(one, "land")
+    assert rc == 0 and "landed" in out, out + err
+    out, err = p.communicate(timeout=240)
+    assert p.returncode == 0 and "open" in out, err
+    b = {l["lane"]: l for l in board(world)["lanes"]}
+    assert b["one"]["state"] == "landed" and b["two"]["state"] == "coding" and b["review"]["waitsFor"] == ["two", "three"]
+
+
+def test_states_only_move_as_allowed(world):
+    start_run(world)
+    tree = lane(world, "one")
+    assert world.flow(tree, "lane", "retry", "--reason", "x")[0] == 2  # coding: nothing to retry
+    assert world.flow(tree, "lane", "report", "ok")[0] == 1  # no summary
+    assert world.flow(tree, "lane", "report", "great", "--summary", "x")[0] == 1
+    assert world.flow(tree, "lane", "report", "needs_human", "--summary", "which colour?")[0] == 0
+    e = entry(world, "one")
+    assert e["state"] == "blocked" and e["reason"] == "needs_human" and e["need"] == "which colour?"
+    assert world.flow(tree, "land")[0] == 2
+    assert world.flow(world.main, "lane", "retry", "r1", "one", "--reason", "blue")[0] == 0
+    assert entry(world, "one")["state"] == "coding"
+    assert world.flow(world.main, "lane", "stop", "r1", "two", "--reason", "cut")[0] == 0
+    assert world.flow(world.session("two"), "lane", "start", "r1", "two")[0] == 2
+    why = world.flow(tree, "why")[1]
+    assert "planned -> coding" in why and "blocked -> coding: retry: blue" in why
+
+
+def test_red_tests_past_the_cap_block_the_lane(world):
+    spec = json.loads(json.dumps(RUN))
+    spec["limits"] = {"redTests": 2}
+    spec["lanes"]["one"]["specs"] = ["Flaky", "Bad"]
+    start_run(world, spec)
+    tree = lane(world, "one")
+    assert world.flow(tree, "test", "Good.one")[0] == 0  # not its own spec
+    for _ in range(2):
+        assert world.flow(tree, "test", "Bad")[0] == 1
+    e = entry(world, "one")
+    assert (e["state"], e["reason"]) == ("blocked", "red_test_cap")
+    assert "2 times in a row" in world.flow(world.main, "board")[1]
+    assert world.flow(world.main, "lane", "retry", "r1", "one")[0] == 0
+    assert entry(world, "one")["counts"] == {}
+
+
+def test_a_quiet_lane_is_stuck_once(world):
+    spec = {**RUN, "stuckAfter": 0.05}
+    start_run(world, spec)
+    lane(world, "one")
+    time.sleep(4)
+    assert {l["lane"]: l["stuck"] for l in board(world)["lanes"]} == {
+        "keeper": False, "one": True, "two": False, "three": False, "review": False}
+    rc, out, _ = world.flow(world.main, "board", "--wait-event", "--timeout", "0.05")
+    assert rc == 0 and "lane one working STUCK" in out
+    rc, out, _ = world.flow(world.main, "board", "--wait-event", "--timeout", "0.02")
+    assert "no event" in out
+
+
+def test_a_coordinator_is_woken_by_events(world):
+    start_run(world)
+    tree = lane(world, "one")
+    p = world.start(world.main, "board", "--wait-event", "--timeout", "2")
+    time.sleep(3)
+    assert p.poll() is None
+    assert world.flow(tree, "lane", "report", "needs_human", "--summary", "help")[0] == 0
+    out, err = p.communicate(timeout=240)
+    assert p.returncode == 0 and "lane one blocked needs_human: help" in out, err
+
+
+# ------------------------------------------------------------- landing
+
+def test_two_landings_go_one_after_the_other(world):
+    bare = origin(world)
+    start_run(world)
+    trees = [lane(world, "one"), lane(world, "keeper")]
+    for t, n in zip(trees, "xy"):
+        commit(t, f"{n}.luau")
+    ps = [world.start(t, "land") for t in trees]
+    for p in ps:
+        out, err = p.communicate(timeout=240)
+        assert p.returncode == 0 and "and pushed" in out, out + err
+    assert out_of("git", "rev-parse", "main", cwd=bare) == out_of("git", "rev-parse", "main", cwd=world.main)
+    assert {(world.main / f"{n}.luau").exists() for n in "xy"} == {True}
+    assert entry(world, "one")["state"] == "landed" and entry(world, "keeper")["state"] == "coding"
+
+
+def test_a_conflict_changes_nothing_and_counts(world):
+    start_run(world)
+    tree = lane(world, "one")
+    commit(tree, "a.luau", "return 10\n")
+    commit(world.main, "a.luau", "return 20\n")
+    before = out_of("git", "rev-parse", "HEAD", cwd=tree)
+    rc, _, err = world.flow(tree, "land")
+    assert rc == 2 and "a.luau" in err
+    assert out_of("git", "rev-parse", "HEAD", cwd=tree) == before and out_of("git", "status", "--porcelain", cwd=tree) == ""
+    assert entry(world, "one")["counts"]["conflicts"] == 1
+
+
+def test_nothing_red_lands(world):
+    settings(world, land={"checks": ["findstr o b.luau"]})
+    spec = json.loads(json.dumps(RUN))
+    spec["checks"] = ["findstr two b.luau"]
+    spec["lanes"]["one"]["specs"] = ["Bad"]
+    start_run(world, spec)
+    tree = lane(world, "one")
+    base = out_of("git", "rev-parse", "main", cwd=world.main)
+    commit(tree, "b.luau", "one\n")
+    rc, out, err = world.flow(tree, "land")
+    assert rc == 1 and "findstr" in err
+    commit(tree, "b.luau", "two\n")
+    rc, out, err = world.flow(tree, "land")
+    assert rc == 1 and "FAIL Bad.fails" in out
+    assert out_of("git", "rev-parse", "main", cwd=world.main) == base and entry(world, "one")["counts"]["landFails"] == 2
+
+
+def test_uncommitted_work_doesnt_land(world):
+    tree = world.session("a")
+    (tree / "new.luau").write_text("return 1\n")
+    rc, _, err = world.flow(tree, "land")
+    assert rc == 2 and "new.luau" in err
+
+
+def test_landing_takes_in_what_origin_got_meanwhile(world):
+    bare = origin(world)
+    other = world.root / "other"
+    git(world.root, "clone", "-q", str(bare), str(other))
+    commit(other, "theirs.luau")
+    git(other, "push", "-q", "origin", "main")
+    tree = world.session("a")
+    commit(tree, "mine.luau")
+    rc, out, err = world.flow(tree, "land")
+    assert rc == 0 and "and pushed" in out, out + err
+    assert (world.main / "theirs.luau").exists() and (world.main / "mine.luau").exists()
+
+
+def test_a_landing_without_origin_stays_local(world):
+    bare = origin(world)
+    bare.rename(world.root / "away")
+    tree = world.session("a")
+    commit(tree, "mine.luau")
+    rc, out, err = world.flow(tree, "land")
+    assert rc == 0 and "NOT pushed" in out, out + err
+    (world.root / "away").rename(bare)
+    tree = world.session("b")
+    commit(tree, "more.luau")
+    assert "and pushed" in world.flow(tree, "land", )[1]
+    assert out_of("git", "rev-parse", "main", cwd=bare) == out_of("git", "rev-parse", "main", cwd=world.main)
+
+
+def test_a_killed_landing_frees_its_turn_and_lands_again(world):
+    start_run(world)
+    tree = lane(world, "one")
+    commit(tree, "x.luau")
+    p = world.start(tree, "land")
+    world.until(lambda: any(s.get("plays") for s in world.studios().values()))
+    p.kill()
+    p.wait(10)
+    assert {l["lane"]: l["state"] for l in board(world)["lanes"]}["one"] == "coding"
+    rc, out, err = world.flow(tree, "land")
+    assert rc == 0, out + err
+    assert entry(world, "one")["state"] == "landed"
+
+
+def test_a_landing_test_goes_before_waiting_ones(world):
+    world.connect("s1")
+    start_run(world)
+    tree = lane(world, "one")
+    commit(tree, "x.luau")
+    first = world.start(world.session("a"), "luau", "-e", "sleep 300", "--timeout", "300")
+    world.until(lambda: world.state("leases.json").get("s1", {}).get("job"))
+    later = world.start(world.session("b"), "luau", "-e", "return 1")
+    world.until(lambda: len(world.queue()) == 1)
+    land = world.start(tree, "land")
+    world.until(lambda: len(world.queue()) == 2)
+    first.kill()
+    world.until(lambda: "flow land" in world.state("leases.json").get("s1", {}).get("what", ""))
+    assert later.poll() is None
+    for p in (land, later):
+        p.communicate(timeout=240)
+        assert p.returncode == 0
+
+
+def test_main_health_names_what_is_new(world):
+    rc, out, err = world.flow(world.main, "health", "Good")
+    assert rc == 0 and "passes" in out, out + err
+    commit(world.main, "broken.luau")
+    rc, out, err = world.flow(world.main, "health", "Good", "Bad")
+    assert rc == 1 and "new since" in out and "Bad.fails" in out, out + err
+    assert world.state("main-health.json")["new"] == ["Bad.fails"]
+    rc, out, _ = world.flow(world.main, "health")  # measured already
+    assert rc == 1 and "Bad.fails" in out
+
+
+def test_a_quarantined_case_is_reported_apart(world):
+    tree = world.session("a")
+    (tree / "docs").mkdir()
+    (tree / "docs/devtest-quarantine.json").write_text(json.dumps({
+        "Bad.fails": {"owner": "keeper", "reason": "old"}, "Good.one": {"owner": "keeper", "reason": "was flaky"}}))
+    for _ in range(3):
+        rc, out, err = world.flow(tree, "test", "Good", "Bad")
+        assert rc == 0 and "quarantined, fails: Bad.fails" in out, out + err
+    assert "ready to leave the quarantine: Good.one" in out
+
+
+# ------------------------------------------------------------- from files
+
+def test_a_session_goes_on_from_the_files(world):
+    start_run(world)
+    tree = lane(world, "one")
+    assert world.flow(tree, "lane", "note", "half done: the gun is next")[0] == 0
+    assert world.flow(tree, "test", "Bad")[0] == 1
+    p = world.start(tree, "test", "Slow.long")
+    world.until(lambda: {l["lane"]: l["state"] for l in board(world)["lanes"]}["one"] == "testing")
+    p.kill()
+    p.wait(10)
+    rc, out, err = world.flow(tree, "resume", CLAUDE_CODE_HOST_SESSION_ID="local_new")
+    assert rc == 0 and "r1 / one: coding" in out and "note: half done: the gun is next" in out, out + err
+    assert "test Bad: exit 1" in out and "next: its last `flow test Bad` failed" in out
+    assert "accept: it works" in out and entry(world, "one")["session"]["app"] == "local_new"
+    rc, out, _ = world.flow(world.main, "resume")
+    assert "one: session local_new" in out and "two: no session" in out
+
+
+def test_a_state_file_broken_by_a_power_cut_is_restored(world):
+    start_run(world)
+    tree = lane(world, "one")
+    assert world.flow(tree, "lane", "note", "x")[0] == 0
+    path = world.main / ".git/flow/runs/r1/state.json"
+    path.write_bytes(b"\0" * path.stat().st_size)
+    assert world.flow(tree, "lane", "show")[0] == 0
+    assert json.loads(path.with_name("state.json.bak").read_text())["lanes"]["one"]["state"] == "coding"
+
+
+def test_a_hold_from_before_a_restart_is_over():
+    import flow
+
+    lease = {"kind": "hold", "tree": os.getcwd(), "at": flow.booted() - 1}
+    if time.time() - flow.booted() < 1700:
+        pytest.skip("this machine just started")
+    assert not flow.hold_live(lease) and 0 < flow.booted() < time.time()
+
+
+def test_locks_a_crash_left_are_removed_at_resume(world):
+    lock = world.main / ".git" / "index.lock"
+    lock.touch()
+    os.utime(lock, (1, 1))
+    assert "removed a lock" in world.flow(world.main, "resume")[1] and not lock.exists()
+    lock.touch()  # a git that runs now
+    assert "removed a lock" not in world.flow(world.main, "resume")[1] and lock.exists()
+
+
+def test_resume_brings_slots_back_when_allowed(world):
+    assert world.flow(world.main, "allow", "up", "--said", "bring them up if the PC restarts")[0] == 0
+    world.close("s1")
+    world.close("s2")
+    rc, out, err = world.flow(world.main, "resume")
+    assert rc == 0 and "s1 is back" in out and "s2 is back" in out, out + err
+    assert world.drove("opened") == ["s1", "s2"]
+
+
+def test_resume_without_a_grant_asks_for_the_user(world):
+    world.close("s1")
+    rc, out, _ = world.flow(world.main, "resume")
+    assert rc == 0 and "flow up s1" in out and world.drove("up") == []
+
+
+def test_the_report_has_every_lane(world):
+    start_run(world)
+    tree = lane(world, "one")
+    world.flow(tree, "test", "Good")
+    assert world.flow(tree, "lane", "report", "ok", "--summary", "works")[0] == 0
+    out = world.flow(world.main, "report", "r1")[1]
+    assert "## one: coding" in out and "1 test runs (0 red)" in out and "Report: ok: works" in out and "## review: planned" in out
+
+
+# ------------------------------------------------------------- captures
+
+def test_shot_and_clip_are_files(world):
+    tree = world.session("a")
+    rc, out, err = world.flow(tree, "shot", "look", "--json")
+    assert rc == 0 and open(json.loads(out)["path"], "rb").read() == b"jpeg", err
+    rc, out, err = world.flow(tree, "clip", "move", "--with", "Good.one", "--json")
+    assert rc == 0 and json.loads(out)["path"].endswith("move.mp4"), err
+    assert (world.root / "clips" / "move.mp4").read_bytes() == b"mp4"
+    rc, _, err = world.flow(tree, "clip", "bad", "--with", "Bad.fails")
+    assert rc == 1 and "failed while it was recorded" in err
+    assert {s["mode"] for s in world.studios().values()} == {"Edit"}
