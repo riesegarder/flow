@@ -38,6 +38,7 @@ flow.plugin_problems = lambda: []
 flow.MCP_START = float(os.environ.get("DRIVE_MCP_START") or flow.MCP_START)
 flow.CHECK_WAIT = 2
 flow.PLAY_WAIT = 4
+flow.READY_WAIT = 4
 
 if __name__ == "__main__":
     flow.main()

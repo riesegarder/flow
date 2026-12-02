@@ -68,10 +68,69 @@ class ToolError(Exception):
     pass
 
 
+CASES = {"Good.one": 0.2, "Good.two": 0.2, "Bad.fails": 0.2, "Slow.long": 30, "Slow.ok": 4}
+SKIPPED = {"Good.skip"}
+
+
+def devtest(studio, code, dm):
+    """The game's side of `flow test`: a DevTest whose flaky case (Flaky.sometimes) fails every second time."""
+    now = time.time()
+    run = studio.get("devtest")
+    if run and now >= run["done"] and not studio.get("result"):
+        studio["result"] = json.dumps({"nonce": run["nonce"], **run["result"]}, ensure_ascii=False)
+    if 'SetAttribute("DevTestRun"' in code:
+        request = json.loads(re.search(r'"DevTestRun", (".*")\)', code).group(1))
+        if run and run["request"] == request:
+            return ""
+        body, nonce = request.rsplit("#", 1)
+        target, stamp = body.split("@", 1)
+        names = [n for n in [*CASES, "Flaky.sometimes", *SKIPPED] if target in ("all", n, n.split(".")[0])]
+        result, took = {"cases": [], "pass": False}, 0
+        if target == "Stale":
+            result["error"] = "STALE CODE: other stamp"
+        elif target == "Huge":
+            result["cases"] = [{"spec": "Huge", "name": f"c{i}", "pass": True, "seconds": 0, "error": "é" * 90}
+                               for i in range(1500)]
+        elif not names:
+            result["error"] = f'no spec named "{target}" in DevTest/Specs'
+        for n in names:
+            spec, name = n.split(".")
+            took += CASES.get(n, 0)
+            if n == "Flaky.sometimes":
+                studio["flaky"] = studio.get("flaky", 0) + 1
+            ok = n != "Bad.fails" and (n != "Flaky.sometimes" or studio["flaky"] % 2 == 1)
+            case = {"spec": spec, "name": name, "pass": ok, "seconds": CASES.get(n, 0)}
+            if n in SKIPPED:
+                case.update(skipped=True, **{"pass": False})
+            elif not ok:
+                case["error"] = "it broke\n  at line 3"
+            result["cases"].append(case)
+        studio.update(result=None, requests=studio.get("requests", 0) + 1, devtest={
+            "request": request, "nonce": nonce, "done": now + took, "names": names, "result": result})
+        return ""
+    if "<<devtest|" in code:
+        ready = "nil" if studio.get("noready") else studio.get("running", Path(studio["stamp"]).read_text().strip())
+        done = "done" if run and studio.get("result") and run["nonce"] in code else "run"
+        busy = run and not studio.get("result")
+        return f"<<devtest|{ready}|{done}|{'1/%d %s' % (len(run['names']), run['names'][0]) if busy and run['names'] else ''}|devtest>>"
+    if "<<part|" in code:  # like Studio: 100000 characters at most
+        data, at = studio["result"].encode(), int(re.search(r"workspace:GetAttribute\(\"DevTestResult\"\)\), (\d+)", code).group(1))
+        end = min(len(data), at + 79999)
+        while end < len(data) and data[end] & 0xC0 == 0x80:
+            end -= 1
+        return f"<<part|{end + 1}|{len(data)}|{data[at - 1:end].decode()}|part>>"[:100000]
+    if "<<console|" in code:
+        lines = [{"kind": "error", "text": "boom in Gun"}] * 2 if dm == "Server" else []
+        return "<<console|" + json.dumps({"n": len(lines), "lines": lines}) + "|console>>"
+    return None
+
+
 def luau(studio, code, dm):
     dms = ["Edit"] if studio["mode"] == "Edit" else ["Client", "Server"]
     if dm not in dms:
         raise ToolError(f"{dm} datamodel is not available in {studio['mode']} mode")
+    if dm in ("Server", "Client") and (hit := devtest(studio, code, dm)) is not None:
+        return hit
     jobs = studio.setdefault("jobs", {})
     name = re.search(r"FlowJob_\w+", code)
     if "task.spawn(function() local R" in code:
@@ -121,7 +180,7 @@ def call(name, args):
             raise ToolError("already in that mode")
         studio["mode"] = "Play" if args["is_start"] else "Edit"
         studio["plays"] = studio.get("plays", 0) + (1 if args["is_start"] else 0)
-        studio["mark"] = None
+        studio["mark"] = studio["devtest"] = studio["result"] = None
         out = "ok"
     else:
         out = luau(studio, args["code"], args["datamodel_type"])

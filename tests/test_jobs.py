@@ -256,6 +256,102 @@ def test_the_session_that_holds_a_slot_can_use_its_own_play(world):
     assert rc == 5 and "other code" in err
 
 
+# ------------------------------------------------------------- flow test
+
+def devtest(world, tree, *args, **env):
+    rc, out, err = world.flow(tree, "test", *args, "--json", timeout=90, **env)
+    return rc, json.loads(out) if out.strip() else None, err
+
+
+def test_devtest_passes_and_stops_play(world):
+    rc, out, err = devtest(world, world.session("a"), "Good")
+    assert rc == 0 and out["ok"] and out["cases"]["Good.one"]["passes"] == 1, err
+    assert out["cases"]["Good.skip"]["skipped"] == 1
+    assert world.studio(out["slot"])["mode"] == "Edit"
+    assert world.state("leases.json") == {} and world.state("play.json") == {}
+    assert out["console"] == [{"dm": "Server", "kind": "error", "text": "boom in Gun", "count": 2}]
+    saved = json.loads(open(out["file"], encoding="utf-8").read())
+    assert saved["runs"][0]["target"] == "Good" and saved["stamp"] == out["stamp"]
+
+
+def test_devtest_failure_exits_1(world):
+    rc, out, err = world.flow(world.session("a"), "test", "Good", "Bad", timeout=90)
+    assert rc == 1 and "FAIL Bad.fails" in out and "at line 3" in out and "FAILED: 2 case(s) passed, 1 failed" in out, err
+    assert "boom in Gun" in out and {s["mode"] for s in world.studios().values()} == {"Edit"}
+
+
+def test_devtest_one_case(world):
+    rc, out, _ = devtest(world, world.session("a"), "Good.two")
+    assert rc == 0 and list(out["cases"]) == ["Good.two"]
+
+
+def test_devtest_repeat_counts_passes(world):
+    rc, out, err = devtest(world, world.session("a"), "Flaky", "--repeat", "3")
+    assert rc == 1 and (out["cases"]["Flaky.sometimes"]["passes"], out["cases"]["Flaky.sometimes"]["runs"]) == (2, 3), err
+
+
+def test_devtest_unknown_spec_exits_1(world):
+    rc, out, _ = devtest(world, world.session("a"), "Nope")
+    assert rc == 1 and "no spec named" in out["errors"][0]
+
+
+def test_devtest_stale_exits_5(world):
+    assert devtest(world, world.session("a"), "Stale")[0] == 5
+    for slot in world.PLACES:
+        world.studio(slot, running="other@1:2")
+    rc, _, err = devtest(world, world.session("b"), "Good")
+    assert rc == 5 and "Test nothing" in err and {s["mode"] for s in world.studios().values()} == {"Edit"}
+
+
+def test_devtest_not_ready_shows_the_console(world):
+    for slot in world.PLACES:
+        world.studio(slot, noready=True)
+    rc, out, err = world.flow(world.session("a"), "test", "Good", timeout=90)
+    assert rc == 1 and "isn't ready" in err and "boom in Gun" in out
+    assert {s["mode"] for s in world.studios().values()} == {"Edit"} and world.state("leases.json") == {}
+
+
+def test_devtest_timeout_exits_3_and_names_the_case(world):
+    rc, _, err = world.flow(world.session("a"), "test", "Slow.long", "--timeout", "3", timeout=90)
+    assert rc == 3 and "Slow.long" in err and {s["mode"] for s in world.studios().values()} == {"Edit"}
+
+
+@pytest.mark.parametrize("how", ["drop", "lose", "crash", "hang"])
+def test_devtest_survives_a_lost_call_and_runs_once(world, how):
+    world.connect("s1")
+    tree = world.session("a")
+    assert luau(world, tree)[0] == 0
+    world.fail(execute_luau=["pass", "pass", "pass", how])  # the stamp, the play mark, ready, then the request
+    rc, out, err = devtest(world, tree, "Good.one")
+    assert rc == 0, err
+    assert world.studio("s1")["requests"] == 1
+    assert json.loads((world.fake / "fail.json").read_text())["execute_luau"] == []
+
+
+def test_devtest_reads_a_result_longer_than_one_answer(world):
+    rc, out, err = devtest(world, world.session("a"), "Huge")
+    assert rc == 0 and len(out["cases"]) == 1500, err
+
+
+def test_devtest_keep_play_holds_the_slot(world):
+    tree = world.session("a")
+    rc, out, err = devtest(world, tree, "Good", "--keep-play")
+    slot = out["slot"]
+    assert rc == 0 and world.studio(slot)["mode"] == "Play" and world.state("leases.json")[slot]["kind"] == "hold", err
+    rc, again, err = luau(world, tree, "--dm", "Server")
+    assert rc == 0 and again["slot"] == slot and world.studio(slot)["mode"] == "Play", err
+    rc, out, err = devtest(world, tree, "Good")
+    assert rc == 0 and world.studio(slot)["plays"] == 2 and world.studio(slot)["mode"] == "Edit", err
+
+
+def test_kept_play_of_an_ended_hold_is_stopped(world):
+    world.connect("s1")
+    assert devtest(world, world.session("a"), "Good", "--keep-play")[0] == 0
+    world.write_state("leases.json", {})
+    rc, _, err = luau(world, world.session("b"))
+    assert rc == 0 and world.studio("s1")["mode"] == "Edit", err
+
+
 # ------------------------------------------------------------- flow studio check
 
 def test_studio_check(world):

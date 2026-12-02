@@ -126,6 +126,14 @@ flow luau <file | -e code> [--dm Edit|Server|Client] [--play] [--timeout 120] [-
                                        already has this exact commit. --play starts play first and stops it after. Exit 1
                                        the code failed, 3 no slot, Studio busy or timed out, 4 no Studio reachable,
                                        5 stale stamp
+flow test <target ...> [--repeat N] [--keep-play] [--timeout 900] [--slot s] [--no-wait] [--json]
+                                       (sessions) run DevTest specs (`Spec`, `"Spec.case name"` or `all`) in a slot's Studio
+                                       with this worktree's code: takes a slot and pushes like `flow luau`, plays, runs, prints
+                                       the failures and the console's errors and warnings outside [DevTest], stops play.
+                                       --repeat runs the targets N times in one play and counts each case's passes;
+                                       --keep-play leaves play on and holds the slot. Everything goes to
+                                       `.git/flow/results/<job>.json`. Exit 1 a case failed (or the game didn't start), the
+                                       others as `flow luau`
 flow studio check [slot] [--json]      which slots' Studios flow can reach, their mode and the exe it uses; reads only,
                                        exit 4 when none (or that slot) is reachable
 flow verify [slot] [--timeout 20]      (sessions) read the last push's stamp back from Studio: exit 0 synced, 5 Studio has

@@ -13,6 +13,7 @@
   flow push                    (session) mirror this worktree onto its slot's stage, stamp, check Studio has it
   flow verify                  (session) check Studio has the last stamp
   flow luau                    (session) run Luau in a free slot's Studio, with this worktree's code
+  flow test                    (session) run DevTest specs in a free slot's Studio, with this worktree's code
   flow studio check            which Studios flow can reach
   flow release                 (session) free the slot when done
   flow status / where / wait / log / port / prune / check
@@ -348,6 +349,7 @@ PROJECT_DEFAULTS = {
     "builtin": {"output": "error", "unused": "error", "const": "warn", "server-only": "warn"},
     "ignore": [".lune/**"],
     "reservedPorts": [],
+    "devtest": {"timeout": 900},
     "rules": [],
     "checks": [],
     "commands": {},
@@ -2883,11 +2885,20 @@ def stop_play(mcp, sid, slot):
     forget_play(slot)
 
 
-def stop_leftover_play(mcp, sid, slot):
-    """Stop play a job left running when it died. Play that flow didn't start is never touched: the user, or a
-    session through its own MCP, is in there."""
+def keep_play(slot):
+    """Leave play running for the session that holds the slot (`flow test --keep-play`)."""
+    with lease_lock():
+        rec = load_json(PLAY, {})
+        if slot in rec:
+            rec[slot]["kept"] = True
+            write_json(PLAY, rec)
+
+
+def stop_leftover_play(mcp, sid, slot, kept=False):
+    """Stop play a job left running when it died, or kept (unless kept: the session that holds the slot uses it).
+    Play that flow didn't start is never touched: the user, or a session through its own MCP, is in there."""
     rec = load_json(PLAY, {}).get(slot)
-    if not rec or owner_alive(rec):
+    if not rec or owner_alive(rec) or (kept and rec.get("kept")):
         return
     _, dms = mcp.mode(sid)
     if "Server" in dms:
@@ -2915,7 +2926,8 @@ for i = 2, R.n do
 	if typeof(x) == "table" then ok, text = pcall(H.JSONEncode, H, x) end
 	out[i - 1] = if ok then text else tostring(x)
 end
-V.Value = string.sub(table.concat(out, "\\t"), 1, 190000)
+local text = table.concat(out, "\\t")
+V.Value = if #text > 80000 then string.sub(text, 1, utf8.offset(text, 0, 80001) - 1) .. `\\n... cut by flow: {#text} bytes` else text
 V:SetAttribute("ok", R[1])
 V:SetAttribute("done", true)
 end)
@@ -2993,10 +3005,10 @@ EXIT = {"unreachable": 4, "lost": 4, "refused": 4, "busy": 3}
 
 
 @contextlib.contextmanager
-def job_studio(what, a):
-    """Everything a Studio job needs: yields (mcp, sid, slot, job, in_play) with this worktree's code in that
+def job_studio(what, a, fresh=False):
+    """Everything a Studio job needs: yields (mcp, sid, slot, job, in_play, stamp) with this worktree's code in that
     Studio. Edit mode: pushed when the stage doesn't have it yet. In play (only in the session's own held slot):
-    refused unless the running code is this worktree's."""
+    refused unless the running code is this worktree's. fresh: play an earlier job kept is stopped first."""
     heal()
     src = synced_source()
     if is_stage(src):
@@ -3010,7 +3022,7 @@ def job_studio(what, a):
                 if not ids:
                     raise StudioError(f"no open Studio has {sinfo['label']} (or Studio's MCP server is off)", "unreachable")
                 sid = ids[0]
-                stop_leftover_play(mcp, sid, slot)
+                stop_leftover_play(mcp, sid, slot, kept=held and not fresh)
                 mode = wait_until(mcp, sid, lambda m, d: m == "Edit" or held, BUSY_WAIT,
                                   f"Waiting for {sinfo['label']} to leave play (flow didn't start it)")
                 dst = served_tree(slot)
@@ -3030,7 +3042,7 @@ def job_studio(what, a):
                     if not value or f"{STAMP_TAG}{value}" not in have:
                         die(f"{sinfo['label']} is in play with other code than this worktree's: stop play, then run "
                             "this again.", 5)
-                yield mcp, sid, slot, job, mode != "Edit"
+                yield mcp, sid, slot, job, mode != "Edit", value
         except StudioError as e:
             studio_log(f"{what} on {slot}: {e}")
             die(f"{slot}: {e}", EXIT[e.kind])
@@ -3046,7 +3058,7 @@ def cmd_luau(a):
     if a.play and dm == "Edit":
         die("--play runs in Server or Client")
     start = time.time()
-    with job_studio("flow luau", a) as (mcp, sid, slot, job, in_play):
+    with job_studio("flow luau", a) as (mcp, sid, slot, job, in_play, _):
         if dm == "Edit" and in_play:
             die(f"{slot} is in play, which has no Edit datamodel: stop play first", 3)
         started = dm != "Edit" and not in_play
@@ -3069,6 +3081,237 @@ def cmd_luau(a):
         flowui.builtins.print(result)
     if error is not None:
         die(f"Luau error ({slot}, {dm}): {error}", 1)
+
+
+# ---------------------------------------------------------------- flow test: DevTest runs
+# The project's DevTest (Studio only, server side) speaks through workspace attributes:
+#   DevTestReady     the stamp of the running code, set once it listens
+#   DevTestRun       flow's request: "<target>@<stamp>#<nonce>"
+#   DevTestProgress  "12/285 Spec.case" while it runs, else nil
+#   DevTestResult    JSON with the nonce: { pass, error?, cases = { { spec, name, pass, skipped?, error?, seconds? } } }
+
+READY_WAIT = 60  # seconds DevTest may take to listen after play started
+RESULTS_KEPT = 100
+
+
+def luau_string(text):
+    return json.dumps(text, ensure_ascii=False)
+
+
+def attribute_text(mcp, sid, name, dm="Server"):
+    """A workspace attribute's whole text: Studio cuts one answer at 100000 characters, so it is read in parts that
+    never split a character."""
+    out, at = "", 1
+    while True:
+        code = (f'local s, i = tostring(workspace:GetAttribute("{name}")), {at} local j = math.min(#s, i + 79999) '
+                'while j < #s and bit32.band(string.byte(s, j + 1), 0xC0) == 0x80 do j -= 1 end '
+                'return `<<part|{j + 1}|{#s}|{string.sub(s, i, j)}|part>>`')
+        got = mcp.luau(sid, code, dm, read_only=True)
+        m = re.search(r"<<part\|(\d+)\|(\d+)\|(.*)\|part>>", got, re.S)
+        if not m:
+            raise StudioError(f"unexpected answer from Studio: {got.strip()[:200]}", "lost")
+        out, at = out + m.group(3), int(m.group(1))
+        if at > int(m.group(2)):
+            return out
+
+
+def devtest_state(mcp, sid, nonce):
+    """(stamp DevTest is ready with or None, the run with this nonce is done, progress)."""
+    got = mcp.luau(sid, f'local W, R = workspace, workspace:GetAttribute("DevTestResult") return "<<devtest|" .. '
+                   f'tostring(W:GetAttribute("DevTestReady")) .. "|" .. (if type(R) == "string" and '
+                   f'string.find(R, "{nonce}", 1, true) then "done" else "run") .. "|" .. '
+                   'tostring(W:GetAttribute("DevTestProgress") or "") .. "|devtest>>"', "Server", read_only=True)
+    m = re.search(r"<<devtest\|(.*?)\|(done|run)\|(.*)\|devtest>>", got, re.S)
+    if not m:
+        raise StudioError(f"unexpected answer from Studio: {got.strip()[:200]}", "lost")
+    return (None if m.group(1) == "nil" else m.group(1)), m.group(2) == "done", m.group(3)
+
+
+def devtest_run(mcp, sid, target, stamp, timeout):
+    """Run one DevTest target and return its result. Setting the same request twice runs it once."""
+    nonce = os.urandom(6).hex()
+    request = f"{target}@{stamp}#{nonce}"
+    mcp.luau(sid, f"workspace:SetAttribute(\"DevTestRun\", {luau_string(request)})", "Server", read_only=True)
+    start = time.time()
+    quiet, shown, told, last = start + 30, "", start, "nothing yet"
+    with busy(f"DevTest {target}"):
+        while True:
+            try:
+                _, done, progress = devtest_state(mcp, sid, nonce)
+                quiet = time.time() + 30
+                if done:
+                    return json.loads(attribute_text(mcp, sid, "DevTestResult"))
+                last = progress or last
+                if progress and progress != shown and time.time() - told > 20:
+                    print(f"  {progress}")
+                    shown, told = progress, time.time()
+            except StudioError as e:
+                if e.kind == "refused" or time.time() > quiet:
+                    raise StudioError(f"lost the run of {target} (last: {last}): {e}", e.kind)
+            if time.time() - start > timeout:
+                raise StudioError(f"{target} isn't done after {timeout:g}s (last: {last})", "busy")
+            time.sleep(1)
+
+
+def devtest_cases(result):
+    """A result's cases in one shape: wanted-opb's DevTest calls them results, with a list of failures."""
+    out = []
+    for c in result.get("cases") or result.get("results") or []:
+        name = f"{c['spec']}.{c['name']}" if c.get("spec") else c["name"]
+        error = c.get("error") or "\n".join(c.get("failures") or []) or c.get("summary") or "failed"
+        out.append({"name": name, "pass": bool(c.get("pass")), "skipped": bool(c.get("skipped")),
+                    "error": None if c.get("pass") or c.get("skipped") else error, "seconds": c.get("seconds")})
+    return out
+
+
+def devtest_tally(runs):
+    """Every case over all runs: {name: {passes, runs, skipped, errors, seconds}}."""
+    out = {}
+    for result in runs:
+        for c in devtest_cases(result):
+            t = out.setdefault(c["name"], {"passes": 0, "runs": 0, "skipped": 0, "errors": [], "seconds": 0})
+            if c["skipped"]:
+                t["skipped"] += 1
+                continue
+            t["runs"] += 1
+            t["passes"] += c["pass"]
+            t["seconds"] = max(t["seconds"], c["seconds"] or 0)
+            if c["error"] and c["error"] not in t["errors"]:
+                t["errors"].append(c["error"])
+    return out
+
+
+CONSOLE = """local out, n = {}, 0
+for _, e in game:GetService("LogService"):GetLogHistory() do
+	local kind = if e.messageType == Enum.MessageType.MessageError then "error" elseif e.messageType == Enum.MessageType.MessageWarning then "warning" else nil
+	if kind and e.timestamp >= %d and string.sub(e.message, 1, 9) ~= "[DevTest]" then
+		n += 1
+		if #out < 100 then table.insert(out, { kind = kind, text = string.sub(e.message, 1, (utf8.offset(e.message, 0, 401) or 401) - 1) }) end
+	end
+end
+return "<<console|" .. game:GetService("HttpService"):JSONEncode({ n = n, lines = out }) .. "|console>>" """
+
+
+def console(mcp, sid, since=0):
+    """Errors and warnings of the Server and Client output outside [DevTest], each text once with its count. A
+    console that can't be read is said, never an empty list."""
+    out, seen = [], {}
+    for dm in ("Server", "Client"):
+        try:
+            got = mcp.luau(sid, CONSOLE % since, dm, read_only=True)
+            data = json.loads(re.search(r"<<console\|(.*)\|console>>", got, re.S).group(1))
+        except (StudioError, ValueError, AttributeError) as e:
+            out.append({"dm": dm, "kind": "error", "text": f"flow couldn't read the {dm} console: {e}", "count": 1})
+            continue
+        for line in data["lines"]:
+            key = (dm, line["kind"], line["text"])
+            if key not in seen:
+                seen[key] = {"dm": dm, **line, "count": 0}
+                out.append(seen[key])
+            seen[key]["count"] += 1
+        if data["n"] > len(data["lines"]):
+            out.append({"dm": dm, "kind": "warning", "text": f"{data['n'] - len(data['lines'])} more lines", "count": 1})
+    return out
+
+
+def show_console(lines, limit=20):
+    if lines:
+        print(f"console outside [DevTest]: {len(lines)} different line(s)")
+    for e in lines[:limit]:
+        print(f"  {e['dm']} {e['kind']}{' x' + str(e['count']) if e['count'] > 1 else ''}: {e['text']}")
+    if len(lines) > limit:
+        print(f"  and {len(lines) - limit} more in the results file")
+
+
+def save_results(job, data):
+    folder = HERE / "results"
+    path = folder / f"{job}.json"
+    write_json(path, data)
+    for old in sorted(folder.glob("*.json"), key=lambda f: f.stat().st_mtime)[:-RESULTS_KEPT]:
+        old.unlink(missing_ok=True)
+    return path
+
+
+def devtest_ready(mcp, sid, stamp):
+    """Wait until the running game's DevTest listens, with this worktree's code."""
+    end = time.time() + READY_WAIT
+    with busy("Waiting for DevTest"):
+        while True:
+            ready, _, progress = devtest_state(mcp, sid, "none")
+            if ready or time.time() > end:
+                break
+            time.sleep(1)
+    if not ready:
+        show_console(console(mcp, sid))
+        die(f"DevTest isn't ready {READY_WAIT:g}s after play started: the game's start failed (errors above), or its "
+            "DevTest is older than `flow test` (it sets no DevTestReady)", 1)
+    if ready != stamp:
+        die(f"the game in play has stamp {ready!r}, not {stamp}. Test nothing.", 5)
+    if progress:
+        die(f"DevTest is already running ({progress})", 3)
+
+
+def cmd_test(a):
+    timeout = a.timeout or project()["devtest"]["timeout"]
+    if a.repeat < 1:
+        die("--repeat needs 1 or more")
+    start, runs, lines = time.time(), [], []
+    with job_studio("flow test " + " ".join(a.targets), a, fresh=True) as (mcp, sid, slot, job, in_play, stamp):
+        since = int(time.time()) if in_play else 0
+        data = {"job": job, "slot": slot, "stamp": stamp, "targets": a.targets, "repeat": a.repeat, "at": start}
+        try:
+            if not in_play:
+                start_play(mcp, sid, slot, job)
+            devtest_ready(mcp, sid, stamp)
+            try:
+                for i in range(a.repeat):
+                    for target in a.targets:
+                        runs.append({"target": target, **devtest_run(mcp, sid, target, stamp, timeout)})
+                        if a.repeat > 1:
+                            print(f"run {i + 1}/{a.repeat} of {target}: {runs[-1].get('summary') or runs[-1].get('error') or 'done'}")
+            finally:
+                lines = console(mcp, sid, since)
+                path = save_results(job, {**data, "seconds": round(time.time() - start, 1), "runs": runs, "console": lines})
+        finally:
+            if not in_play and a.keep_play and runs:
+                keep_play(slot)
+                with lease_lock():
+                    l = leases()
+                    if l.get(slot, {}).get("job") == job:
+                        l[slot]["kind"] = "hold"
+                        save_leases(l)
+            elif not in_play:
+                stop_play(mcp, sid, slot)
+    tally = devtest_tally(runs)
+    errors = [f"{r['target']}: {r['error']}" for r in runs if r.get("error")]
+    failed = {n: t for n, t in tally.items() if t["passes"] < t["runs"]}
+    ran = sum(t["runs"] for t in tally.values())
+    if not ran and not errors:
+        errors.append("no case ran" + (": every one was skipped" if tally else ""))
+    ok = not failed and not errors
+    stale = any("STALE CODE" in e for e in errors)
+    if a.json:
+        sys.stdout.write(json.dumps({**data, "ok": ok, "cases": tally, "errors": errors, "console": lines,
+                                     "seconds": round(time.time() - start, 1), "file": str(path)}) + "\n")
+    else:
+        for name, t in failed.items():
+            print(f"FAIL {name}" + (f" ({t['passes']}/{t['runs']} passed)" if a.repeat > 1 else ""))
+            for e in t["errors"]:
+                print("  " + e.strip().replace("\n", "\n  "))
+        for e in errors:
+            print(f"ERROR {e}")
+        show_console(lines)
+        slow = sorted((n for n in tally if tally[n]["seconds"] >= 5), key=lambda n: -tally[n]["seconds"])[:5]
+        if slow:
+            print("slowest: " + ", ".join(f"{n} {tally[n]['seconds']:.1f}s" for n in slow))
+        skipped = sum(t["skipped"] > 0 for t in tally.values())
+        print(f"{'PASS' if ok else 'FAILED'}: {len(tally) - len(failed) - skipped} case(s) passed, {len(failed)} failed"
+              + (f", {skipped} skipped" if skipped else "") + (f", {a.repeat} runs each" if a.repeat > 1 else "")
+              + f" in {time.time() - start:.0f}s ({slot}, {stamp}); {path}")
+    if a.keep_play and not in_play and runs:
+        print(f"play is still on in {slot}, held for this worktree; its next `flow test` stops it")
+    if not ok:
+        sys.exit(5 if stale else 1)
 
 
 def cmd_studio(a):
@@ -3448,7 +3691,7 @@ def project_commands():
 
 # commands that run or look at Rojo servers (Windows only for now) and need the repo's slot state
 SERVER_CMDS = {"up", "down", "restart", "update", "status", "doctor", "where", "wait", "push", "stamp", "release",
-               "ports", "slot", "register", "prune", "verify", "open", "log", "port", "luau", "studio"}
+               "ports", "slot", "register", "prune", "verify", "open", "log", "port", "luau", "test", "studio"}
 # commands after which this machine's old slots are saved in flow.json (never from an agent)
 ADOPT_CMDS = {"up", "slot", "status", "ports", "register", "restart", "update", "down", "open"}
 
@@ -3566,6 +3809,13 @@ def main():
     s.add_argument("--timeout", type=float, default=120, help="seconds the code may run (default 120)")
     job_options(s)
     s.set_defaults(fn=cmd_luau)
+    s = sub.add_parser("test", help="run DevTest specs in a slot's Studio with this worktree's code")
+    s.add_argument("targets", nargs="+", metavar="target", help="Spec, \"Spec.case name\" or all")
+    s.add_argument("--repeat", type=int, default=1, help="run the targets this many times, report passes per case")
+    s.add_argument("--keep-play", action="store_true", help="leave play running and hold the slot")
+    s.add_argument("--timeout", type=float, help="seconds one target may run (default 900, flow.json devtest.timeout)")
+    job_options(s)
+    s.set_defaults(fn=cmd_test)
     s = sub.add_parser("studio", help="`flow studio check`: which Studios flow can reach, and how")
     s.add_argument("action", choices=["check"])
     slot_option(s)
