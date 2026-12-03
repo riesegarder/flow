@@ -73,6 +73,17 @@ CASES = {"Good.one": 0.2, "Good.two": 0.2, "Bad.fails": 0.2, "Slow.long": 30, "S
 SKIPPED = {"Good.skip"}
 
 
+def spec_files(studio):
+    """Cases of the spec files in the code Studio has (DevTest/Specs/<Spec>.luau, `name = "..."`): one passes when its
+    name says "always", or when the feature's code (feature.luau) is there too."""
+    stage = Path(studio["stamp"]).parents[1]
+    out = {}
+    for f in sorted((stage / "DevTest" / "Specs").glob("*.luau")):
+        for n in re.findall(r'name = "([^"]+)"', f.read_text()):
+            out[f"{f.stem}.{n}"] = "always" in n or (stage / "feature.luau").exists()
+    return out
+
+
 def devtest(studio, code, dm):
     """The game's side of `flow test`: a DevTest whose flaky case (Flaky.sometimes) fails every second time."""
     now = time.time()
@@ -85,7 +96,8 @@ def devtest(studio, code, dm):
             return ""
         body, nonce = request.rsplit("#", 1)
         target, stamp = body.split("@", 1)
-        names = [n for n in [*CASES, "Flaky.sometimes", *SKIPPED] if target in ("all", n, n.split(".")[0])]
+        files = spec_files(studio)
+        names = [n for n in [*CASES, "Flaky.sometimes", *SKIPPED, *files] if target in ("all", n, n.split(".")[0])]
         result, took = {"cases": [], "pass": False}, 0
         if target == "Stale":
             result["error"] = "STALE CODE: other stamp"
@@ -100,6 +112,8 @@ def devtest(studio, code, dm):
             if n == "Flaky.sometimes":
                 studio["flaky"] = studio.get("flaky", 0) + 1
             ok = n != "Bad.fails" and (n != "Flaky.sometimes" or studio["flaky"] % 2 == 1)
+            if n in files:
+                ok = files[n]
             case = {"spec": spec, "name": name, "pass": ok, "seconds": CASES.get(n, 0)}
             if n in SKIPPED:
                 case.update(skipped=True, **{"pass": False})

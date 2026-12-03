@@ -2,10 +2,11 @@
 import json
 import os
 import subprocess
+import sys
 import time
 
 import pytest
-from conftest import NO_WINDOW, git
+from conftest import NO_WINDOW, TESTS, git
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="the server commands are Windows only")
 
@@ -627,3 +628,124 @@ def test_a_clip_holds_its_slot_only_so_long(world):
     rc, _, err = world.flow(tree, "clip", "slow", "--with", "Slow.long")
     assert rc != 0 and "ran past the clip's 0.05 min" in err, err
     assert world.state("leases.json") == {} or all(not v.get("job") for v in world.state("leases.json").values())
+
+
+# ------------------------------------------------------------- planning and proof
+
+PROOF = {"run": "r1", "lanes": {
+    "one": {"files": ["feature.luau", "DevTest/Specs/Feat.luau"],
+            "accept": [{"text": "the feature works", "case": "Feat.needs the feature"},
+                       {"text": "it feels right", "human": True}]},
+    "two": {"after": ["one"], "files": ["b.luau"], "accept": [{"text": "good", "case": "Good.one"}]}}}
+
+
+def run_file(world, spec):
+    path = world.root / "plan.json"
+    path.write_text(json.dumps(spec))
+    return str(path)
+
+
+def test_run_check_sizes_the_plan_to_the_slots_and_the_files(world):
+    many = {"run": "big", "lanes": {f"l{i}": {"files": ["shared.luau"] if i < 2 else [f"f{i}.luau"],
+                                             "accept": ["works"] if i == 0 else [{"text": "x", "case": f"S{i}.c"}]}
+                                     for i in range(6)}}
+    rc, out, err = world.flow(world.main, "run", "check", run_file(world, many))
+    assert rc == 0, out + err
+    assert "6 lanes start at once but 2 slot(s) carry about 4" in out
+    assert "l0 and l1 both edit shared.luau" in out and "not mapped to a case" in out and "wave 1: l0" in out
+    many["lanes"]["l3"]["accept"] = [{"text": "x", "case": "NoCase"}]
+    rc, out, _ = world.flow(world.main, "run", "check", run_file(world, many))
+    assert rc == 1 and "names no case" in out
+    rc, out, _ = world.flow(world.main, "run", "check", run_file(world, PROOF))
+    assert rc == 0 and "wave 2: two" in out and "Test in Studio: one: it feels right" in out, out
+
+
+def test_report_ok_needs_each_accept_item_proven_and_new_cases_failing_on_base(world):
+    start_run(world, PROOF)
+    one = lane(world, "one")
+    (one / "DevTest" / "Specs").mkdir(parents=True)
+    (one / "DevTest" / "Specs" / "Feat.luau").write_text(
+        'return {\n\tcases = {\n\t\t{\n\t\t\tname = "needs the feature",\n\t\t},\n\t\t{\n\t\t\tname = "always passes",'
+        '\n\t\t},\n\t},\n}\n')
+    commit(one, "feature.luau")
+    rc, out, err = world.flow(one, "lane", "report", "ok", "--summary", "done")
+    assert rc == 2 and "never ran" in out and "wasn't run on base" in out, out + err
+    assert world.flow(one, "test", "Feat", "--repeat", "5")[0] == 0
+    rc, out, err = world.flow(one, "test", "--new-vs-base")
+    assert rc == 1 and "VACUOUS Feat.always passes" in out and "fails on base (good) Feat.needs the feature" in out, out + err
+    assert entry(world, "one")["base"]["Feat.always passes"]["result"] == "vacuous"
+    rc, out, err = world.flow(one, "lane", "report", "ok", "--summary", "done")
+    assert rc == 2 and "VACUOUS" in out and "--vacuous-ok" in err, out + err
+    rc, out, err = world.flow(one, "lane", "report", "ok", "--summary", "done", "--vacuous-ok", "it guards the setup",
+                              "--test", "the jump feels right")
+    assert rc == 0, out + err
+    assert entry(world, "one")["state"] == "landed" and entry(world, "one")["report"]["excused"] == {
+        "vacuous": "it guards the setup"}
+    report = world.flow(world.main, "report", "r1")[1]
+    assert "one: it feels right" in report and "one: the jump feels right" in report and "VACUOUS" in report
+
+
+def test_a_change_after_the_last_run_needs_a_new_run(world):
+    start_run(world, PROOF)
+    two = lane(world, "two", world.session("two"))
+    world.flow(world.main, "lane", "stop", "r1", "one", "--reason", "not in this test")
+    assert world.flow(two, "test", "Good")[0] == 0
+    time.sleep(1.1)  # commit times have seconds
+    commit(two, "b.luau")
+    rc, out, _ = world.flow(two, "lane", "report", "ok", "--summary", "done")
+    assert rc == 2 and "no run since the code last changed" in out, out
+    assert world.flow(two, "test", "Good")[0] == 0
+    assert world.flow(two, "lane", "report", "ok", "--summary", "done")[0] == 0
+
+
+def hook(world, tree, **more):
+    p = subprocess.run([sys.executable, str(TESTS / "drive.py"), "hook", "stop"],
+                       cwd=tree, env=world.env(), input=json.dumps({"cwd": str(tree), "session_id": "s", **more}),
+                       capture_output=True, text=True, encoding="utf-8", creationflags=NO_WINDOW)
+    assert p.returncode == 0, p.stderr
+    return json.loads(p.stdout) if p.stdout.strip() else None
+
+
+def test_the_stop_hook_keeps_an_unfinished_lane_going(world):
+    start_run(world)
+    assert hook(world, world.main) is None  # the coordinator, or anyone not on a lane
+    assert hook(world, world.session("free")) is None
+    one = lane(world, "one")
+    commit(one, "x.luau")
+    got = hook(world, one)
+    assert got["decision"] == "block" and "lane one of run r1 isn't finished" in got["reason"], got
+    assert "flow land" in got["reason"] and "(1/3)" in got["reason"]
+    assert "(2/3)" in hook(world, one)["reason"] and "(3/3)" in hook(world, one)["reason"]
+    assert hook(world, one) is None  # the fourth time with nothing done: let it end, and tell the coordinator
+    assert entry(world, "one")["state"] == "blocked" and entry(world, "one")["reason"] == "stuck"
+
+
+def test_the_stop_hook_lets_a_waiting_or_reported_lane_end(world):
+    start_run(world)
+    two = lane(world, "two")
+    assert "flow gate --wait" in hook(world, two)["reason"]
+    p = world.start(two, "gate", "--wait")
+    world.until(lambda: entry(world, "two").get("doing"))
+    assert hook(world, two) is None
+    p.kill()
+    three = lane(world, "three")
+    assert world.flow(three, "lane", "report", "needs_human", "--summary", "needs a decision")[0] == 0
+    assert hook(world, three) is None
+
+
+def test_ready_lanes_wake_the_coordinator_and_the_coordinator_may_let_one_land_early(world):
+    start_run(world)
+    one = lane(world, "one")
+    world.flow(world.main, "board", "--wait-event", "--lanes", "--timeout", "0.05")
+    assert world.flow(one, "lane", "report", "ok", "--summary", "done", "--unmapped", "a test lane")[0] == 0
+    rc, out, _ = world.flow(world.main, "board", "--wait-event", "--lanes", "--timeout", "1")
+    ready = out.split("ready to start (gate open, no session yet): ")[1].split("\n")[0]
+    assert "lane two ready" in out and "two" in ready, out
+    three = lane(world, "three")
+    world.flow(world.main, "lane", "retry", "r1", "one", "--reason", "more")
+    commit(three, "t.luau")
+    rc, out, err = world.flow(three, "land")
+    assert rc == 3 and "allow-land" in err
+    assert world.flow(world.main, "lane", "allow-land", "r1", "three", "--reason", "only its own files")[0] == 0
+    rc, out, err = world.flow(three, "land")
+    assert rc == 0 and "landed" in out, out + err

@@ -168,18 +168,20 @@ def write_json(path, data):
 
 
 def patient(fn):
-    """Windows refuses to open or replace a file for the moment another flow has it open: try for a second."""
-    for _ in range(20):
+    """Windows refuses to open or replace a file for the moment another flow has it open: try for a few seconds."""
+    for i in range(40):
         try:
             return fn()
         except PermissionError:
-            time.sleep(0.05)
+            time.sleep(0.05 if i < 20 else 0.2)
     return fn()
 
 
 def read_raw(path):
-    with open(path, encoding="utf-8-sig", newline="") as f:  # keeps the file's own line endings
-        return f.read()
+    def read():
+        with open(path, encoding="utf-8-sig", newline="") as f:  # keeps the file's own line endings
+            return f.read()
+    return patient(read)  # another flow replacing the file holds it for a moment on Windows
 
 
 def write_raw(path, text):
@@ -325,7 +327,7 @@ def sync_with_main(tree):
     conflicts, error, out = rebase_on_main(tree, autostash=True)
     if conflicts:
         return False, (f"branch is {n} commit(s) behind local main and `git rebase main` conflicts in "
-                       f"{', '.join(conflicts)} (aborted, nothing changed)")
+                       f"{', '.join(conflicts)} (undone: the branch is unchanged at {before})")
     if error:
         return False, f"branch is {n} commit(s) behind local main and couldn't be rebased: {error}"
     after = run(["git", "rev-parse", "--short", "HEAD"], cwd=tree).stdout.strip()
@@ -373,10 +375,12 @@ PROJECT_DEFAULTS = {
         "instance": "ReplicatedStorage.Source.Modules.SharedModules.FlowStamp",
     },
     "generated": ["Packages/", "ServerPackages/", "DevPackages/", "sourcemap.json", "BlinkClient.luau", "BlinkServer.luau"],
-    "builtin": {"output": "error", "unused": "error", "const": "warn", "server-only": "warn"},
+    "builtin": {"output": "error", "unused": "error", "const": "warn", "server-only": "warn", "tests-weakened": "warn"},
     "ignore": [".lune/**"],
     "reservedPorts": [],
     "devtest": {"timeout": 300},
+    # where test cases live: for new cases (`flow test --new-vs-base`), accept items and the tests-weakened check
+    "tests": {"devtest": ["**/DevTest/Specs/*.luau"], "lune": ["tests/**/*.spec.luau"], "luneRun": "lune run test"},
     "clip": {"maxMinutes": 10},  # one `flow clip` holds its slot this long at most
     "land": {"checks": []},
     "rules": [],
@@ -1293,7 +1297,7 @@ def cmd_up(a):
     if a.tree and len(targets) > 1:
         die("--tree serves one worktree: give one slot")
     targets = may_start("up", targets) or targets
-    memory_warning(", before more Studios open")
+    low_memory(cfg, targets, a.low_memory)
     check_origin(main_checkout())
     up_slots(targets, tree=a.tree, base=a.base, quiet=a.quiet, open_studio=not a.no_open)
 
@@ -2219,7 +2223,7 @@ def cmd_open(a):
         check_slots(cfg, names)
         targets = names or [pick_slot(cfg, None)[0]]
     targets = may_start("open", targets) or targets
-    memory_warning(", before more Studios open")
+    low_memory(cfg, targets, a.low_memory)
     if is_agent() and not all(can_open(cfg, x) for x in targets):
         die("a Studio may already have it open: flow can't see every open place", 3)
     open_places(cfg, targets, force=a.force)
@@ -3671,6 +3675,7 @@ def run_tests(a, what, src=None, first=False):
     bound = bound_lane(src or toplevel())
     with lane_doing(bound, "testing", what):
         got = run_targets(a, what, src, first)
+    note_cases(bound, got["cases"], src or toplevel())
     if got["ok"]:
         pay_owed(src or toplevel(), a.targets)
     LAST["note"] = f"{got['passed']} passed, {len(got['failed'])} failed" + (f": {', '.join(sorted(got['failed'])[:3])}" if got["failed"] else "")
@@ -3818,6 +3823,10 @@ def show_tests(a, got):
 
 
 def cmd_test(a):
+    if a.new_vs_base:
+        return cmd_test_base(a)
+    if not a.targets:
+        die("flow test <Spec | \"Spec.case name\" | all> [...]")
     if a.repeat < 1:
         die("--repeat needs 1 or more")
     got = run_tests(a, "flow test " + " ".join(a.targets))
@@ -3982,7 +3991,7 @@ MOVES = {("planned", "coding"), ("planned", "stopped"), ("coding", "landed"), ("
          ("coding", "stopped"), ("blocked", "coding"), ("blocked", "stopped"), ("stopped", "coding"),
          ("landed", "coding")}
 REASONS = ("studio_unreachable", "red_test_cap", "land_fail_cap", "conflict_cap", "stuck", "needs_human")
-LIMITS = {"redTests": 4, "landFails": 3, "conflicts": 3}
+LIMITS = {"redTests": 4, "landFails": 3, "conflicts": 3, "stopBlocks": 3}
 LIMIT_REASON = {"redTests": "red_test_cap", "landFails": "land_fail_cap", "conflicts": "conflict_cap"}
 STUCK_AFTER = 45  # minutes without a flow command, a commit or an edit
 JOURNALED = {"push", "verify", "luau", "test", "clip", "shot", "gate", "land", "doctor", "check", "health"}
@@ -4044,10 +4053,13 @@ def lane_edit(name, lane):
 def journal(name, lane, **line):
     path = run_dir(name) / f"{lane}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"t": round(time.time(), 1), **line}, ensure_ascii=False) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
+
+    def add():
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": round(time.time(), 1), **line}, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    patient(add)
 
 
 def journal_lines(name, lane):
@@ -4196,6 +4208,172 @@ def gate_lanes(spec, lane, key):
     return list(dict.fromkeys(out))
 
 
+# ---------------- planning: does the plan fit the tools?
+
+def accept_items(c):
+    """A lane's accept list in one shape: {text, case?, human?}. A plain string is an item no case proves yet."""
+    out = []
+    for item in c.get("accept", []):
+        if isinstance(item, str):
+            out.append({"text": item})
+        elif isinstance(item, dict) and str(item.get("text") or "").strip():
+            out.append({"text": str(item["text"]), **({"case": str(item["case"])} if item.get("case") else {}),
+                        **({"human": True} if item.get("human") else {})})
+        else:
+            die(f"an accept item is a string or {{\"text\": ..., \"case\": \"Spec.case\"}} / {{\"text\": ..., \"human\": "
+                f"true}}: {item!r}")
+    return out
+
+
+def is_lune_case(case):
+    return case.startswith("lune:")
+
+
+def case_spec(case):
+    """The spec a case belongs to: "Spec" of "Spec.case", the test file's stem of "lune:stem.case"."""
+    return (case[5:] if is_lune_case(case) else case).split(".", 1)[0]
+
+
+def repo_specs(root):
+    """{"devtest": {Spec: path}, "lune": {stem: path}} of the specs in a checkout, by flow.json "tests" globs."""
+    files = [f for f in git_out(["ls-files"], root).splitlines() if f]
+    out = {"devtest": {}, "lune": {}}
+    for kind in out:
+        pats = [glob_re(g) for g in project()["tests"][kind]]
+        for f in files:
+            if any(p.match(f) for p in pats):
+                name = Path(f).name
+                stem = name[:-len(".spec.luau")] if name.endswith(".spec.luau") else Path(f).stem
+                out[kind][stem] = f
+    return out
+
+
+def waves(spec):
+    """{lane: wave number}: wave 1 starts at once, wave n after a lane of wave n-1 (`after` gates)."""
+    memo = {}
+
+    def wave(lane):
+        if lane not in memo:
+            memo[lane] = 1 + max([wave(x) for x in gate_lanes(spec, lane, "after")] or [0])
+        return memo[lane]
+
+    return {lane: wave(lane) for lane in spec["lanes"]}
+
+
+def ordered(spec, a, b):
+    """True when one of the lanes only starts or lands after the other: their edits never meet unrebased."""
+    def before(x, y, seen=()):
+        for k in ("after", "landAfter"):
+            for z in gate_lanes(spec, y, k):
+                if z == x or (z not in seen and before(x, z, (*seen, z))):
+                    return True
+        return False
+    return before(a, b) or before(b, a)
+
+
+def lane_files(root, c, tracked):
+    """(the tracked files a lane's `files` globs name, the literal paths that don't exist yet)."""
+    have, new = set(), set()
+    for g in c.get("files", []):
+        g = g.replace("\\", "/")
+        if any(ch in g for ch in "*?"):
+            pat = glob_re(g)
+            have |= {f for f in tracked if pat.match(f)}
+        elif g in tracked:
+            have.add(g)
+        elif any(f.startswith(g.rstrip("/") + "/") for f in tracked):
+            have |= {f for f in tracked if f.startswith(g.rstrip("/") + "/")}
+        else:
+            new.add(g)
+    return have, new
+
+
+def plan_check(spec, name):
+    """What flow can tell about a plan before it runs: [(level, text)], level "error", "warn" or "info"."""
+    out = []
+    lanes = spec["lanes"]
+    root = main_checkout()
+    try:
+        slots = list(config()["slots"])
+    except SystemExit:
+        slots = []
+    cap = spec.get("maxActiveLanes") or 2 * max(len(slots), 1)
+    w = waves(spec)
+    workers = [l for l in lanes if not lanes[l].get("keepOpen")]
+    first = [l for l in workers if w[l] == 1]
+    out.append(("info", f"{len(lanes)} lanes on {len(slots)} slot(s) ({', '.join(slots) or 'none'}); up to {cap} lanes "
+                        "work at once (`maxActiveLanes`, default 2 per slot)"))
+    for n in sorted(set(w.values())):
+        names = [l for l in lanes if w[l] == n]
+        out.append(("info", f"wave {n}: {', '.join(names)}" + (" (start at once)" if n == 1 else
+                                                              " (start each when its gate opens: `flow board` lists it as ready)")))
+    if len(first) > cap:
+        out.append(("warn", f"{len(first)} lanes start at once but {len(slots)} slot(s) carry about {cap}: Studio jobs "
+                            "queue, slots look sick under the load (p042: 12 lanes on 4 slots). Put later lanes `after` "
+                            "earlier ones (waves), or split the run"))
+    if not slots:
+        out.append(("warn", "no Studio slots in flow.json: lanes can't run DevTest specs or clips"))
+    tracked = set(f for f in git_out(["ls-files"], root).splitlines() if f)
+    specs = repo_specs(root)
+    files = {l: lane_files(root, lanes[l], tracked) for l in lanes}
+    for l in workers:
+        if not lanes[l].get("files"):
+            out.append(("warn", f"{l}: no `files` list: flow can't see which lanes edit the same files"))
+    names = list(workers)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            both = sorted((files[a][0] & files[b][0]) | (files[a][1] & files[b][1]))
+            if both:
+                calm = ordered(spec, a, b)
+                out.append(("info" if calm else "warn",
+                            f"{a} and {b} both edit {', '.join(both[:4])}{' and more' if len(both) > 4 else ''}"
+                            + (": they land in order, the later one rebases" if calm else
+                               ": a conflict waits at landing. Give the file to one lane, make a small shared-edits lane "
+                               "the others wait for, or `landAfter`")))
+    unmapped, human, mapped = [], [], 0
+    for l in workers:
+        c = lanes[l]
+        items = accept_items(c)
+        if not items and not c.get("specs"):
+            out.append(("warn", f"{l}: no accept items and no specs: nothing proves its work"))
+        for it in items:
+            if it.get("human"):
+                human.append(f"{l}: {it['text']}")
+            elif it.get("case"):
+                mapped += 1
+                kind = "lune" if is_lune_case(it["case"]) else "devtest"
+                s = case_spec(it["case"])
+                if s not in specs[kind] and not any(Path(f).stem.split(".")[0] == s for f in files[l][1]):
+                    out.append(("info", f"{l}: {it['case']} is in a new {kind} spec {s} (the lane writes it)"))
+                if not is_lune_case(it["case"]) and "." not in it["case"]:
+                    out.append(("error", f"{l}: case {it['case']!r} names no case: \"Spec.case name\" or "
+                                         "\"lune:stem.test name\""))
+            else:
+                unmapped.append(f"{l}: {it['text']}")
+        for s in c.get("specs", []):
+            if s.split(".", 1)[0] not in specs["devtest"]:
+                out.append(("info", f"{l}: spec {s} doesn't exist yet (new?)"))
+    total = mapped + len(unmapped) + len(human)
+    if total:
+        out.append(("info", f"accept: {total} item(s), {mapped} mapped to a case, {len(human)} for a human"
+                            + (f", {len(unmapped)} not mapped" if unmapped else "")))
+    for u in unmapped:
+        out.append(("warn", f"not mapped to a case (`report ok` will refuse it): {u}"))
+    for h in human:
+        out.append(("info", f"Test in Studio: {h}"))
+    d = spec.get("discord")
+    if d:
+        out.append(("info", f"discord: posting goes on at `flow run start` into the thread \"{d.get('thread', name)}\" for "
+                            f"{d.get('hours', 16):g}h and off at `flow run close`; lanes post by hand (`ctx post --as <lane>`)"))
+    return out
+
+
+def show_plan(found):
+    for level, text in found:
+        print(("ERROR: " if level == "error" else "WARNING: " if level == "warn" else "  ") + text)
+    return not any(level == "error" for level, _ in found)
+
+
 def cmd_run(a):
     if a.action == "list":
         for name in open_runs():
@@ -4206,18 +4384,25 @@ def cmd_run(a):
     if not a.target:
         die(f"flow run {a.action} needs a " + ("run file" if a.action == "start" else "run"))
     if a.action == "close":
-        run_spec(a.target)
+        spec = run_spec(a.target)
         with lease_lock():
             st = run_state(a.target)
             st["closed"] = time.time()
             write_kept(run_dir(a.target) / "state.json", st)
         print(f"{a.target} is closed; its files stay in {run_dir(a.target)}")
+        if spec.get("discord") and st.get("discordOn"):
+            discord_off()
         return
     if not Path(a.target).is_file():
         die(f"no file {a.target}")
     spec = load_json(a.target, {}, strict=True)
     name = spec.get("run") or Path(a.target).stem
     check_run(spec, name)
+    if a.action == "check":
+        print(f"{name}: the plan against this machine's tools")
+        if not show_plan(plan_check(spec, name)):
+            sys.exit(1)
+        return
     known = run_dir(name) / "run.json"
     with lease_lock():
         before = load_kept(known)
@@ -4232,9 +4417,7 @@ def cmd_run(a):
         write_kept(known, {**spec, "run": name, "file": str(Path(a.target).resolve())})
         write_kept(run_dir(name) / "state.json", st)
     print(f"{name}: {len(spec['lanes'])} lanes" + (" (updated)" if before else "") + f", state in {run_dir(name)}")
-    bare = [l for l, c in spec["lanes"].items() if not c.get("specs") and not c.get("accept") and not c.get("keepOpen")]
-    if bare:
-        print(f"WARNING: no specs and no accept: {', '.join(bare)}. Nothing proves these lanes' work")
+    show_plan([x for x in plan_check(spec, name) if x[0] != "info" or x[1].startswith(("wave", "Test in Studio"))])
     for other in open_runs():
         if other != name and time.time() - max([run_state(other).get("started") or 0] + [
                 last_sign(other, l, lane_entry(run_state(other), l)) for l in run_spec(other)["lanes"]]) > QUIET_RUN_HOURS * 3600:
@@ -4242,23 +4425,36 @@ def cmd_run(a):
     g = grant()
     if g:
         print(f"a grant is running: {show_grant(g)}. `flow allow up --said ...` replaces it, `flow allow --off` ends it")
-    if before is None and spec.get("discord"):
-        discord_on(spec["discord"])
+    if before is None and spec.get("discord") and discord_on(spec["discord"], name):
+        with lease_lock():
+            st = run_state(name)
+            st["discordOn"] = time.time()
+            write_kept(run_dir(name) / "state.json", st)
 
 
 QUIET_RUN_HOURS = 12
 
 
-def discord_on(d):
-    """The run file's Discord thread: posting on for the whole run, from here, so no lane has to turn it on."""
-    thread, hours = d.get("thread"), d.get("hours", 16)
+def discord_on(d, name):
+    """The run file's Discord thread: posting on for the whole run, from here, so no lane has to turn it on. Lanes
+    post by hand (`ctx post --as <lane>`); `flow run close` turns it off again."""
+    thread, hours = d.get("thread") or name, d.get("hours", 16)
     if not shutil.which("ctx"):
         print("WARNING: the run file asks for Discord but `ctx` isn't installed here: nothing will be posted")
-        return
-    p = subprocess.run(["ctx", "post", "--on", f"{hours:g}h", *(["--thread", thread] if thread else [])],
+        return False
+    p = subprocess.run(["ctx", "post", "--on", f"{hours:g}h", "--thread", thread], cwd=main_checkout(),
                        capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
     said = (p.stdout + p.stderr).strip()
     print(f"discord: {said}" if p.returncode == 0 else f"WARNING: `ctx post --on` failed, nothing will be posted: {said}")
+    return p.returncode == 0
+
+
+def discord_off():
+    if not shutil.which("ctx"):
+        return
+    p = subprocess.run(["ctx", "post", "--off"], cwd=main_checkout(), capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", creationflags=NO_WINDOW)
+    print(f"discord: {(p.stdout + p.stderr).strip()}")
 
 
 # ---------------- lanes
@@ -4320,8 +4516,23 @@ def cmd_lane(a):
         if not (a.summary or "").strip():
             die("a report needs --summary")
         details = load_json(a.details, {}, strict=True) if a.details else None
+        problems, excused = [], {}
+        if status == "ok":
+            problems = proof_problems(name, lane, e, a)
+            why = {"unmapped": a.unmapped, "vacuous": a.vacuous_ok, "unproven": a.unchecked, "base": a.unchecked}
+            excused = {k: why[k] for k in dict.fromkeys(k for k, _ in problems) if why.get(k)}
+            left = [(k, t) for k, t in problems if k not in excused]
+            if left:
+                for _, t in left:
+                    print(f"  {t}")
+                hints = {"unmapped": "--unmapped \"<why no case proves it>\"", "vacuous": "--vacuous-ok \"<why>\"",
+                         "unproven": "run the case (`flow test \"Spec.case\" --repeat 5`), or --unchecked \"<why>\"",
+                         "base": "`flow test --new-vs-base`, or --unchecked \"<why>\""}
+                die(f"{lane} isn't reported: its accept items and new cases aren't proven ({len(left)} above). Fix them, "
+                    "or say why in the report: " + "; ".join(hints[k] for k in dict.fromkeys(k for k, _ in left)), 2)
         with lane_edit(name, lane) as e:
-            e["report"] = {"status": status, "summary": a.summary.strip(), "details": details, "at": time.time()}
+            e["report"] = {"status": status, "summary": a.summary.strip(), "details": details, "at": time.time(),
+                           "tests": a.test or [], "proof": problems, "excused": excused}
         journal(name, lane, event="report", status=status, summary=a.summary.strip())
         if status == "needs_human" and e["state"] == "coding":
             set_state(name, lane, "blocked", "needs_human", a.summary.strip())
@@ -4329,7 +4540,8 @@ def cmd_lane(a):
             set_state(name, lane, "stopped", a.summary.strip())
         elif status == "ok" and e["state"] == "coding" and not run_spec(name)["lanes"][lane].get("keepOpen"):
             set_state(name, lane, "landed", "reported ok")  # done: the gates of the lanes after it open
-        print(f"{lane}: reported {status}")
+        print(f"{lane}: reported {status}" + (f" ({len(problems)} proof gap(s) explained: {', '.join(excused)})"
+                                               if problems else ""))
         landed = e.get("landed") or []
         if landed:
             print("landed: " + ", ".join(f"{x['from'][:7]}..{x['to'][:7]}" for x in landed))
@@ -4348,6 +4560,11 @@ def cmd_lane(a):
                 die(f"--reason is one of {', '.join(REASONS)}")
             set_state(name, lane, "blocked", a.reason, a.summary or "")
         print(f"{lane} is {'stopped' if a.action == 'stop' else 'blocked'}")
+    elif a.action == "allow-land":
+        with lane_edit(name, lane) as e:
+            e["landEarly"] = a.reason or "the coordinator allowed it"
+        journal(name, lane, event="note", text=f"may land before its gates: {a.reason or ''}".strip())
+        print(f"{lane} may land before {', '.join(open_gates(name, lane, 'landAfter') + open_gates(name, lane, 'after')) or 'its gates'}")
     elif a.action == "retry":
         if e["state"] not in ("blocked", "stopped", "landed"):
             die(f"{lane} is {e['state']}: nothing to retry", 2)
@@ -4433,8 +4650,11 @@ def lane_card(name, lane):
                        ("land after", c.get("landAfter")), ("notes", c.get("notes"))):
         if value:
             print(f"  {key}: {value if isinstance(value, str) else ', '.join(map(str, value))}")
-    for item in c.get("accept", []):
-        print(f"  accept: {item}")
+    for it in accept_items(c):
+        runs = (e.get("cases") or {}).get(it.get("case") or "", [])
+        print(f"  accept: {it['text']}" + (" [for a human: Test in Studio]" if it.get("human") else
+                                          f" [{it['case']}" + (f", last {runs[-1]['passes']}/{runs[-1]['runs']}" if runs else ", not run")
+                                          + "]" if it.get("case") else " [no case maps it: `report ok` asks why]"))
     tree = e.get("tree")
     if tree:
         there = Path(tree).exists()
@@ -4533,6 +4753,15 @@ def stuck(name, lane, e, spec):
             and time.time() - last_sign(name, lane, e) > after)
 
 
+def over_time(name, lane, e, spec):
+    """Hours a lane has worked past its budget (`maxHours`, the lane's or the run's), or 0."""
+    hours = spec["lanes"][lane].get("maxHours", spec.get("maxHours"))
+    began = next((l["t"] for l in journal_lines(name, lane) if l.get("event") == "session"), None)
+    if not hours or not began or e["state"] != "coding":
+        return 0
+    return max(0.0, (time.time() - began) / 3600 - float(hours))
+
+
 def board(name):
     spec, st = run_spec(name), run_state(name)
     lanes = []
@@ -4540,6 +4769,7 @@ def board(name):
         e = lane_entry(st, lane)
         gates = open_gates(name, lane, "after") if e["state"] in ("planned", "coding") else []
         lanes.append({"lane": lane, "state": lane_now(e), "since": e.get("since"), "reason": e.get("reason"),
+                      "ready": e["state"] == "planned" and not gates, "overTime": round(over_time(name, lane, e, spec), 1),
                       "need": e.get("need"), "waitsFor": gates, "doing": (e.get("doing") or {}).get("what")
                       if lane_now(e) != e["state"] else None, "stuck": stuck(name, lane, e, spec),
                       "branch": e.get("branch"), "tree": e.get("tree"), "session": (e.get("session") or {}).get("app"),
@@ -4603,20 +4833,33 @@ def host_memory():
     return round(s.ullAvailPhys / 2 ** 30, 1), round(s.ullTotalPhys / 2 ** 30, 1)
 
 
-def memory_warning(more=""):
+def low_memory(cfg, targets, anyway=False):
+    """Opening one more Studio (1.3 to 2.4 GB each) on a full machine makes every slot slow: refused under
+    LOW_MEMORY_GB free, unless --low-memory. Slots whose Studio is already connected open nothing."""
     m = host_memory()
-    if m and m[0] < LOW_MEMORY_GB:
-        print(f"WARNING: only {m[0]:g} GB of {m[1]:g} GB RAM free{more}: Studios answer slowly when the machine is this "
-              "full, and slots then look sick. Close a Studio or idle sessions, or set Studio's graphics quality low")
+    more = [x for x in targets if not slot_report(cfg, x)[3]]
+    if not m or m[0] >= LOW_MEMORY_GB or not more:
+        return
+    text = (f"only {m[0]:g} GB of {m[1]:g} GB RAM free: another Studio ({', '.join(more)}) would make every slot answer "
+            "slowly and look sick. Close a Studio or idle sessions first")
+    if not anyway:
+        die(text + ", or add --low-memory to open it anyway", 3)
+    print(f"WARNING: {text}")
 
 
 def show_board(b):
-    print(f"run {b['run']}")
+    working = [l for l in b["lanes"] if l["state"] not in ("planned", "landed", "stopped", "blocked")]
+    gated = [l for l in b["lanes"] if l["waitsFor"]]
+    ready = [l["lane"] for l in b["lanes"] if l.get("ready")]
+    print(f"run {b['run']}: {len(working)} lane(s) working, {len(gated)} waiting at gates, "
+          f"{sum(l['state'] in ('landed', 'stopped') for l in b['lanes'])} done")
+    if ready:
+        print(f"  ready to start (gate open, no session yet): {', '.join(ready)}: start a session for each")
     for l in b["lanes"]:
         print(f"  {l['lane']}: {l['state']}" + (f" ({l['doing']})" if l["doing"] else "")
               + (f" {l['reason']}: {l['need']}" if l["reason"] else "")
               + (f", waits for {', '.join(l['waitsFor'])}" if l["waitsFor"] else "")
-              + (", STUCK" if l["stuck"] else "")
+              + (", STUCK" if l["stuck"] else "") + (f", {l['overTime']:g}h OVER its time budget" if l.get("overTime") else "")
               + (f", last sign {ago(l['lastSign'])}" if l["lastSign"] and l["state"] not in ("landed", "stopped", "planned") else "")
               + (f", {l['branch']}" if l["branch"] else "")
               + (f", report {l['report']['status']}" if l["report"] else "")
@@ -4675,8 +4918,9 @@ def board_marks(b, lanes_only=False):
     busy machine makes slots flap), and a lane going back to work is no event."""
     marks = {}
     for l in b["lanes"]:
-        state = l["state"] if l["state"] in ("blocked", "landed", "stopped") else "working"
-        marks[f"lane {l['lane']}"] = state + (f" {l['reason']}: {l['need']}" if l["reason"] else "") + (" STUCK" if l["stuck"] else "")
+        state = l["state"] if l["state"] in ("blocked", "landed", "stopped") else "ready" if l.get("ready") else "working"
+        marks[f"lane {l['lane']}"] = (state + (f" {l['reason']}: {l['need']}" if l["reason"] else "") + (" STUCK" if l["stuck"] else "")
+                                      + (" OVER its time budget" if l.get("overTime") else ""))
         if l["landed"]:
             marks[f"landing of {l['lane']}"] = l["landed"][-1]["to"]
         if l["report"]:
@@ -4727,26 +4971,74 @@ def cmd_why(a):
 
 
 def cmd_report(a):
-    """The run's record as Markdown, from the journals."""
+    """The run's morning report as Markdown: what landed, what proves it, what needs a person, then each lane."""
     name = a.run_pos or one_run(a)
     spec, st = run_spec(name), run_state(name)
-    out = [f"# {name}", "", f"Started {clock(st.get('started'))}."]
-    use = {}
-    for lane in spec["lanes"]:
-        e, lines = lane_entry(st, lane), journal_lines(name, lane)
-        out += ["", f"## {lane}: {lane_now(e)}" + (f" ({e.get('reason')}: {e.get('need')})" if e.get("reason") else ""), ""]
-        studio = sum(l.get("seconds") or 0 for l in lines if l.get("slot"))
-        gated = sum(l.get("seconds") or 0 for l in lines if str(l.get("cmd", "")).startswith("gate"))
-        tests = [l for l in lines if str(l.get("cmd", "")).startswith("test")]
-        for l in lines:
-            if l.get("slot"):
-                use[l["slot"]] = use.get(l["slot"], 0) + (l.get("seconds") or 0)
-        out.append(f"- Studio jobs {studio / 60:.0f} min, waiting at gates {gated / 60:.0f} min, "
-                   f"{len(tests)} test runs ({sum(bool(l.get('code')) for l in tests)} red), "
-                   f"{len(e.get('landed') or [])} landing(s)")
-        if e.get("report"):
-            out.append(f"- Report: {e['report']['status']}: {e['report']['summary']}")
-        out += [f"- {line_text(l)}" for l in lines]
+    main = main_checkout()
+    lanes = list(spec["lanes"])
+    entries = {l: lane_entry(st, l) for l in lanes}
+    out = [f"# Run {name}", "",
+           f"Started {clock(st.get('started'))}" + (f", closed {clock(st['closed'])}" if st.get("closed") else ", still open")
+           + ". Agent checks are not verification: lanes \"passed automated checks\" at most, until someone tests them.",
+           "", "| Lane | State | Report | Landed | Accept |", "| --- | --- | --- | --- | --- |"]
+    human, attention, use = [], [], {}
+    for l in lanes:
+        e, c = entries[l], spec["lanes"][l]
+        items = accept_items(c)
+        mapped = [i for i in items if i.get("case") and not i.get("human")]
+        rep = e.get("report") or {}
+        out.append(f"| {l} | {lane_now(e)}" + (f" ({e.get('reason')})" if e.get("reason") else "") + " | "
+                   + (rep.get("status") or "-") + " | " + (", ".join(f"`{x['from'][:7]}..{x['to'][:7]}`" for x in e.get("landed") or []) or "-")
+                   + " | " + (f"{len(mapped)}/{len(items)} by cases" + (", with gaps" if rep.get("proof") else "")
+                              if items else "-") + " |")
+        human += [f"{l}: {i['text']}" for i in items if i.get("human")] + [f"{l}: {t}" for t in rep.get("tests") or []]
+        if e["state"] == "blocked":
+            attention.append(f"{l} is blocked ({e.get('reason')}): {e.get('need') or ''}")
+        elif e["state"] in ("coding", "planned") and not c.get("keepOpen"):
+            attention.append(f"{l} didn't finish: {lane_now(e)}" + (", STUCK" if stuck(name, l, e, spec) else ""))
+        for k, why in (rep.get("excused") or {}).items():
+            attention.append(f"{l} reported ok with {k}: {why}")
+        for k, t in rep.get("proof") or []:
+            attention.append(f"{l}: {t}")
+        for x in e.get("landed") or []:
+            for f in weakened_between(main, x["from"], x["to"]):
+                attention.append(f"{l} changed tests in {x['from'][:7]}..{x['to'][:7]}: {f}")
+    out += ["", "## Test in Studio", ""] + ([f"- {h}" for h in human] or ["- (nothing listed by the plan or the lanes)"])
+    owed = owed_lines()
+    h = load_json(HEALTH, None)
+    out += ["", "## Needs a person", ""] + ([f"- {x}" for x in attention + [f"main {o}" for o in owed]] or ["- nothing"])
+    out += ["", "## Main", "", f"- main is at `{head(main, 'main')[:7]}`" + (
+        f"; DevTest all at `{h['sha'][:7]}` ({clock(h['at'])}): " + ("passes" if h["ok"] else f"{len(h['failed'])} failing: "
+                                                                    + ", ".join(h["failed"][:8])) if h else "; `flow health` never ran")]
+    for l in lanes:
+        e, c = entries[l], spec["lanes"][l]
+        lines = journal_lines(name, l)
+        rep = e.get("report") or {}
+        out += ["", f"## {l}: {lane_now(e)}" + (f" ({e.get('reason')}: {e.get('need')})" if e.get("reason") else ""), ""]
+        if rep:
+            out.append(f"- Report {rep.get('status')}: {rep.get('summary')}")
+        for x in e.get("landed") or []:
+            out.append(f"- Landed `{x['from'][:7]}..{x['to'][:7]}` {clock(x['at'])}" + (" (follow-up)" if x.get("followup") else "")
+                       + ("" if x.get("pushed") else " NOT pushed"))
+        for it in accept_items(c):
+            how = "for a human" if it.get("human") else "not mapped" if not it.get("case") else it["case"]
+            runs = (e.get("cases") or {}).get(it.get("case") or "", [])
+            got = f": last {runs[-1]['passes']}/{runs[-1]['runs']}" if runs else ""
+            out.append(f"- Accept \"{it['text']}\": {how}{got}")
+        for case, b in sorted((e.get("base") or {}).items()):
+            out.append(f"- New case {case}: " + ("VACUOUS (passes on base)" if b["result"] == "vacuous" else "fails on base"))
+        if spec.get("decisions"):
+            out.append(f"- Decisions: {spec['decisions'].rstrip('/')}/{l}.md")
+        studio = sum(x.get("seconds") or 0 for x in lines if x.get("slot"))
+        gated = sum(x.get("seconds") or 0 for x in lines if str(x.get("cmd", "")).startswith("gate"))
+        tests = [x for x in lines if str(x.get("cmd", "")).startswith("test")]
+        for x in lines:
+            if x.get("slot"):
+                use[x["slot"]] = use.get(x["slot"], 0) + (x.get("seconds") or 0)
+        out.append(f"- Studio jobs {studio / 60:.0f} min, waiting at gates {gated / 60:.0f} min, {len(tests)} test runs "
+                   f"({sum(bool(x.get('code')) for x in tests)} red), {len(e.get('landed') or [])} landing(s)")
+        shown = [x for x in lines if x.get("event") in ("state", "report", "landed", "note") or x.get("code")]
+        out += [f"  - {line_text(x)}" for x in shown[-15:]]
     out += ["", "## Slots", ""] + [f"- {x}: {t / 60:.0f} min of jobs" for x, t in sorted(use.items())]
     text = "\n".join(out) + "\n"
     if a.out:
@@ -4755,6 +5047,341 @@ def cmd_report(a):
         print(f"wrote {a.out}")
     else:
         flowui.builtins.print(text)
+
+
+# ---------------- proof: accept items, new cases, the stop gate
+
+NEW_CASE_RUNS = 5  # a case the lane added must pass this many runs in a row (runs.md: 5/5)
+CASE_KEPT = 8  # results kept per case on a lane
+
+
+def note_cases(bound, tally, tree):
+    """Each case's result on the lane: what `report ok` reads to see an accept item proven."""
+    if not bound:
+        return
+    sha = head(Path(tree))
+    with lane_edit(*bound) as e:
+        cases = e.setdefault("cases", {})
+        for n, t in tally.items():
+            if t["runs"]:
+                cases[n] = (cases.get(n, []) + [{"passes": t["passes"], "runs": t["runs"], "at": time.time(),
+                                                  "head": sha}])[-CASE_KEPT:]
+
+
+def last_code_change(tree):
+    """When the branch's code last changed (author time: a rebase keeps it): its newest commit off main that touches
+    more than docs."""
+    for line in git_out(["log", "--format=%H %at", "main..HEAD"], tree).splitlines():
+        sha, at = line.split()
+        names = git_out(["diff-tree", "--no-commit-id", "--name-only", "-r", sha], tree).splitlines()
+        if any(not (n.startswith("docs/") or n.endswith(".md")) for n in names):
+            return float(at)
+    return 0.0
+
+
+def lune_results(tree, stems):
+    """{"lune:stem.test": passed} from the project's Lune runner, for the test files of these stems."""
+    cmd = project()["tests"].get("luneRun")
+    if not cmd or not shutil.which(cmd.split()[0]):
+        return {}
+    p = subprocess.run(cmd.split() + [f"{s}.spec" for s in sorted(stems)], cwd=tree, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+    out, stem = {}, None
+    for raw in (p.stdout + p.stderr).splitlines():
+        line = re.sub(r"\x1b\[[0-9;]*m", "", raw).rstrip()
+        m = re.match(r"^\s*([✓✗])\s+(.*?)(?:\s+\d+(?:\.\d+)?s)?$", line)
+        if m and stem:
+            out[f"lune:{stem}.{m.group(2).strip()}"] = m.group(1) == "✓"
+        elif line.strip().endswith(".spec.luau"):
+            stem = Path(line.strip()).name[:-len(".spec.luau")]
+    return out
+
+
+def case_proof(e, case, since, need):
+    """(proven, how) of one DevTest case from the lane's recorded runs after its last code change."""
+    runs = [r for r in (e.get("cases") or {}).get(case, []) if r["at"] >= since]
+    if not runs:
+        return False, "no run since the code last changed" if (e.get("cases") or {}).get(case) else "never ran"
+    if runs[-1]["passes"] < runs[-1]["runs"]:
+        return False, f"last run {runs[-1]['passes']}/{runs[-1]['runs']}"
+    best = max((r for r in runs if r["passes"] == r["runs"]), key=lambda r: r["runs"])
+    if best["runs"] < need:
+        return False, f"{best['runs']}/{best['runs']}, a new case needs {need}/{need} (`--repeat {need}`)"
+    return True, f"{best['passes']}/{best['runs']}"
+
+
+def spec_texts(tree, rev, kind):
+    """{stem: text} of a revision's specs of one kind."""
+    specs = repo_specs_at(tree, rev)[kind]
+    return {s: git_out(["show", f"{rev}:{p}"], tree) for s, p in specs.items()}
+
+
+def repo_specs_at(tree, rev):
+    files = [f for f in git_out(["ls-tree", "-r", "--name-only", rev], tree).splitlines() if f]
+    out = {"devtest": {}, "lune": {}}
+    for kind in out:
+        pats = [glob_re(g) for g in project()["tests"][kind]]
+        for f in files:
+            if any(p.match(f) for p in pats):
+                name = Path(f).name
+                out[kind][name[:-len(".spec.luau")] if name.endswith(".spec.luau") else Path(f).stem] = f
+    return out
+
+
+LUNE_CASE = re.compile(r"\bt\.test\(\s*\"((?:[^\"\\]|\\.)*)\"")
+DEVTEST_CASE = re.compile(r"^\s*name\s*=\s*\"((?:[^\"\\]|\\.)*)\"", re.M)
+
+
+def new_cases(tree, e=None):
+    """The cases this branch added (not on its merge base): {"devtest": [Spec.case], "lune": [lune:stem.case]},
+    and the spec files they are in."""
+    base = git_out(["merge-base", "HEAD", "main"], tree)
+    now, then = repo_specs_at(tree, "HEAD"), repo_specs_at(tree, base)
+    out, paths = {"devtest": [], "lune": []}, set()
+    for kind, pattern in (("devtest", DEVTEST_CASE), ("lune", LUNE_CASE)):
+        for stem, path in now[kind].items():
+            text = git_out(["show", f"HEAD:{path}"], tree)
+            old = git_out(["show", f"{base}:{then[kind][stem]}"], tree) if stem in then[kind] else ""
+            if text == old:
+                continue
+            seen = pattern.findall(text)
+            if kind == "devtest" and e and e.get("cases"):  # DevTest's own names beat a regex over the file
+                seen = [n.split(".", 1)[1] for n in e["cases"] if n.split(".", 1)[0] == stem] or seen
+            for n in dict.fromkeys(seen):
+                if f'"{n}"' not in old:
+                    out[kind].append(f"{stem}.{n}" if kind == "devtest" else f"lune:{stem}.{n}")
+                    paths.add(path)
+    return out, sorted(paths), base
+
+
+def cmd_test_base(a):
+    """Every case this branch added, run on its merge base (main's code plus the new spec files): it must fail there,
+    or it proves nothing about this branch's code (VACUOUS)."""
+    tree = toplevel()
+    bound = bound_lane(tree)
+    e = lane_entry(run_state(bound[0]), bound[1]) if bound else None
+    found, paths, base = new_cases(tree, e)
+    if a.targets:
+        keep = {t.split(".", 1)[0] for t in a.targets}
+        found = {k: [c for c in v if case_spec(c) in keep] for k, v in found.items()}
+    if not any(found.values()):
+        print("this branch adds no test cases: nothing to run on its base")
+        return
+    main = main_checkout()
+    temp = main / ".claude" / "worktrees" / f"flow-base-{os.getpid()}"
+    run(["git", "worktree", "add", "--quiet", "--force", "--detach", str(temp), base], cwd=main, check=True)
+    result = {}
+    try:
+        for path in paths:
+            (temp / path).parent.mkdir(parents=True, exist_ok=True)
+            (temp / path).write_bytes((tree / path).read_bytes())
+        if found["lune"]:
+            got = lune_results(temp, {case_spec(c) for c in found["lune"]})
+            for c in found["lune"]:
+                result[c] = "vacuous" if got.get(c) else "fails"
+        if found["devtest"]:
+            print(f"on base {base[:7]} with this branch's spec files: {', '.join(found['devtest'])}")
+            job = argparse.Namespace(targets=found["devtest"], repeat=1, keep_play=False, timeout=a.timeout, slot=a.slot,
+                                     no_wait=a.no_wait, json=False, no_retry=True)
+            got = run_targets(job, "flow test --new-vs-base", temp, False)
+            for c in found["devtest"]:
+                t = got["cases"].get(c)
+                result[c] = "vacuous" if t and t["runs"] and t["passes"] == t["runs"] else "fails"
+    finally:
+        run(["git", "worktree", "remove", "--force", str(temp)], cwd=main)
+    sha = head(tree)
+    if bound:
+        with lane_edit(*bound) as e:
+            e.setdefault("base", {}).update({c: {"result": r, "at": time.time(), "head": sha} for c, r in result.items()})
+    for c, r in sorted(result.items()):
+        print(("VACUOUS " if r == "vacuous" else "fails on base (good) ") + c)
+    bad = [c for c, r in result.items() if r == "vacuous"]
+    LAST["note"] = f"{len(result) - len(bad)} new case(s) fail on base, {len(bad)} VACUOUS"
+    if bad:
+        print(f"{len(bad)} new case(s) pass without this branch's code: they don't test it. Make them fail on base "
+              "(assert what the feature changes), or `flow lane report ok --vacuous-ok \"<why>\"` when that is right "
+              "(e.g. \"nothing breaks when X\")")
+        sys.exit(1)
+
+
+def proof_problems(name, lane, e, a):
+    """What keeps `report ok` from saying the lane is proven: [(kind, text)]."""
+    c = run_spec(name)["lanes"][lane]
+    tree = Path(e["tree"]) if e.get("tree") and Path(e["tree"]).exists() else None
+    if c.get("keepOpen") or not tree:
+        return []
+    out = []
+    since = last_code_change(tree)
+    found, _, _ = new_cases(tree, e)
+    new = set(found["devtest"]) | set(found["lune"])
+    items = accept_items(c)
+    lune = {it["case"] for it in items if it.get("case") and is_lune_case(it["case"])}
+    lune_got = lune_results(tree, {case_spec(x) for x in lune}) if lune else {}
+    for it in items:
+        if it.get("human"):
+            continue
+        if not it.get("case"):
+            out.append(("unmapped", f"\"{it['text']}\": no case proves it"))
+            continue
+        case = it["case"]
+        if is_lune_case(case):
+            ok = lune_got.get(case)
+            if not ok:
+                out.append(("unproven", f"\"{it['text']}\": {case} " + ("fails" if ok is False else "didn't run")))
+            continue
+        ok, how = case_proof(e, case, since, NEW_CASE_RUNS if case in new else 1)
+        if not ok:
+            out.append(("unproven", f"\"{it['text']}\": {case}: {how}"))
+    checked = e.get("base") or {}
+    for case in sorted(new):
+        b = checked.get(case)
+        if not b:
+            out.append(("base", f"{case} is new and wasn't run on base: `flow test --new-vs-base`"))
+        elif b["result"] == "vacuous":
+            out.append(("vacuous", f"{case} passes on base too (VACUOUS): it doesn't test this branch's code"))
+    return out
+
+
+def stop_gate(h):
+    """Claude Code's Stop hook for lane sessions: None lets the session end its turn, else why it may not."""
+    cwd = h.get("cwd") or os.getcwd()
+    p = run(["git", "rev-parse", "--show-toplevel"], cwd=cwd) if Path(cwd).is_dir() else None
+    if not p or p.returncode != 0:
+        return None
+    tree = Path(p.stdout.strip())
+    bound = bound_lane(tree)
+    if not bound:
+        return None
+    name, lane = bound
+    e = lane_entry(run_state(name), lane)
+    if e["state"] != "coding" or e.get("report"):
+        return None
+    if lane_now(e) != "coding":  # a gate wait, a test or a landing of its own still runs: it wakes the session
+        return None
+    with lease_lock():
+        live = [x for x in waiting() if same_path(x["tree"], tree)]
+        live += [x for x in leases().values() if job_live(x) and same_path(x["tree"], tree)]
+    if live:
+        return None
+    spec = run_spec(name)
+    waits = open_gates(name, lane, "after")
+    left = (f"waits for {', '.join(waits)} and no `flow gate --wait` runs: start it in the background (it wakes you "
+            "when the gate opens), then end the turn" if waits else next_step(name, lane, e, spec))
+    done = [l for l in journal_lines(name, lane) if l.get("event") != "stop"]
+    sig = f"{head(tree)}|{len(done)}|{','.join(sorted(changed_files_of(tree)))}"
+    limit = {**LIMITS, **spec.get("limits", {}), **spec["lanes"][lane].get("limits", {})}["stopBlocks"]
+    with lane_edit(name, lane) as e:
+        last = e.get("stopBlocks") or {}
+        n = last.get("n", 0) + 1 if last.get("sig") == sig else 1
+        e["stopBlocks"] = {"n": n, "sig": sig, "at": time.time()}
+    journal(name, lane, event="stop", n=n, left=left)
+    if n > limit:
+        set_state(name, lane, "blocked", "stuck", f"ended its turn {n} times without finishing or reporting: {left}")
+        return None
+    return (f"lane {lane} of run {name} isn't finished, so this session goes on ({n}/{limit}). Next: {left}. When the "
+            f"lane is done and landed: `flow lane report ok --summary \"...\"`. If it can't be done: `flow lane report "
+            f"needs_human --summary \"<what it needs>\"`.")
+
+
+def cmd_hook(a):
+    """`flow hook stop`: Claude Code's Stop hook (JSON on stdin). Prints a block decision for a lane session that
+    would end its turn with its lane unfinished; silent for every other session."""
+    import threading
+
+    got = {}
+
+    def read():
+        try:
+            got["text"] = sys.stdin.read()
+        except (OSError, ValueError):
+            pass
+
+    t = threading.Thread(target=read, daemon=True)
+    t.start()
+    t.join(2)
+    try:
+        h = json.loads(got.get("text") or "{}")
+    except ValueError:
+        h = {}
+    cwd = h.get("cwd")
+    if cwd and Path(cwd).is_dir() and not os.environ.get("FLOW_HOOK_HOP"):
+        common = git_out(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd)
+        if not common:
+            return
+        if not _COMMON or not same_path(common, _COMMON):  # the session works in another repo: flow's state is there
+            me = [sys.executable] + ([] if getattr(sys, "frozen", False) else [sys.argv[0]])
+            p = subprocess.run(me + ["hook", a.event], cwd=cwd, input=got.get("text") or "", capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", env={**os.environ, "FLOW_HOOK_HOP": "1"},
+                               creationflags=NO_WINDOW)
+            sys.stdout.write(p.stdout)
+            return
+    if not _COMMON:
+        return
+    try:
+        reason = stop_gate(h)
+    except SystemExit:
+        return
+    if reason:
+        flowui.builtins.print(json.dumps({"decision": "block", "reason": reason}))
+
+
+ASSERTION = re.compile(r"\bt\.(ok|eq|near|throws|waitFor|fail|equal|expect)\b|\bassert\w*\s*\(|\bexpect\s*\(")
+NUMBER = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?")
+
+
+def removed_lines(root, base, path, to=None):
+    """{line number in base: text} of the lines a change takes out of a file."""
+    p = run(["git", "diff", "-U0", base, *([to] if to else []), "--", path], cwd=root)
+    out, cur = {}, 0
+    for line in p.stdout.splitlines():
+        m = re.match(r"@@ -(\d+)", line)
+        if m:
+            cur = int(m.group(1))
+        elif line.startswith("-") and not line.startswith("---"):
+            out[cur] = line[1:]
+            cur += 1
+    return out
+
+
+def is_test_file(path):
+    return any(glob_re(g).match(path) for kind in ("devtest", "lune") for g in project()["tests"][kind])
+
+
+def weakened(root, base, path, to=None):
+    """What a change takes out of a test file: removed assertions, removed or renamed cases, changed numbers in an
+    assertion (a looser bound, a longer wait). [(base line, text)]."""
+    if not is_test_file(path):
+        return []
+    gone = removed_lines(root, base, path, to)
+    if not gone:
+        return []
+    if to:
+        now = git_out(["show", f"{to}:{path}"], root)
+    else:
+        now = (root / path).read_text(encoding="utf-8", errors="replace") if (root / path).exists() else ""
+    kept = {" ".join(l.split()) for l in now.splitlines()}
+    shapes = {NUMBER.sub("#", " ".join(l.split())) for l in now.splitlines() if ASSERTION.search(l)}
+    out = []
+    for ln, line in gone.items():
+        s = " ".join(line.split())
+        if not s or s.startswith("--") or s in kept:
+            continue
+        for pattern in (DEVTEST_CASE, LUNE_CASE):
+            for n in pattern.findall(line):
+                if f'"{n}"' not in now:
+                    out.append((ln, f"case \"{n}\" removed or renamed"))
+        if ASSERTION.search(line):
+            if NUMBER.sub("#", s) in shapes:
+                out.append((ln, f"numbers changed in an assertion (looser?): `{s[:100]}`"))
+            else:
+                out.append((ln, f"assertion removed: `{s[:100]}`"))
+    return out
+
+
+def weakened_between(root, a, b):
+    """Test weakenings a landed range made, as lines for the report."""
+    files = git_out(["diff", "--name-only", "--diff-filter=MD", a, b], root).splitlines()
+    return [f"{f}:{ln} (before) {text}" for f in files if f for ln, text in weakened(root, a, f, b)]
 
 
 # ---------------- landing
@@ -4830,7 +5457,7 @@ def rebase_on_main(tree, autostash=False):
     when files came or went. Returns (conflicting files, error, git's output); on a conflict or an error the rebase is
     undone."""
     tree = Path(tree)
-    before = head(tree)
+    before, branch = head(tree), git_out(["symbolic-ref", "--quiet", "--short", "HEAD"], tree)
     p = git_run(["rebase", *(["--autostash"] if autostash else []), "main"], tree)
     outs, said = generated_files(tree), p.stdout + p.stderr
     for _ in range(200):
@@ -4841,13 +5468,28 @@ def rebase_on_main(tree, autostash=False):
         if not files or set(files) - outs:
             if mid_rebase(tree):
                 run(["git", "rebase", "--abort"], cwd=tree)
+            back_on(tree, branch, before)
             return (files, None, said) if files else ([], rebase_error(p.stdout + p.stderr), said)
         regen_blink(tree)
         git_run(["add", "--", *files], tree)
         p = git_run(["-c", "core.editor=true", "rebase", "--continue"], tree)
         said += p.stdout + p.stderr
     run(["git", "rebase", "--abort"], cwd=tree)
+    back_on(tree, branch, before)
     return [], "the rebase doesn't end", said
+
+
+def back_on(tree, branch, sha):
+    """After an undone rebase: the branch checked out again at its old commit, never a detached HEAD (an abort that
+    lost the race with another git process left one in p042)."""
+    if not branch or git_out(["symbolic-ref", "--quiet", "--short", "HEAD"], tree) == branch:
+        return
+    if head(tree, f"refs/heads/{branch}") != sha:
+        run(["git", "branch", "--force", branch, sha], cwd=tree)
+    p = run(["git", "checkout", "--quiet", branch], cwd=tree)
+    if p.returncode != 0:
+        print(f"WARNING: the rebase was undone but {branch} isn't checked out again: `git checkout {branch}` "
+              f"(it is at {sha[:7]})")
 
 
 def served_by_a_slot(tree):
@@ -4989,9 +5631,10 @@ def cmd_land(a):
             die(f"{bound[1]} is {e['state']}" + (f" ({e.get('reason')}: {e.get('need')})" if e.get("reason") else "")
                 + ": nothing lands from it", 2)
         followup = e["state"] == "landed"
-        left = open_gates(*bound, "landAfter") + open_gates(*bound, "after")
+        left = [] if e.get("landEarly") else open_gates(*bound, "landAfter") + open_gates(*bound, "after")
         if left:
-            die(f"{bound[1]} lands only after {', '.join(left)}: `flow gate --land --wait` first", 3)
+            die(f"{bound[1]} lands only after {', '.join(left)}: `flow gate --land --wait` first (the coordinator can "
+                f"let it land now: `flow lane allow-land {bound[0]} {bound[1]} --reason ...`)", 3)
     if mid_rebase(tree):
         die("a rebase is half done here: finish it or `git rebase --abort`, then land", 2)
     dirty = changed_files_of(tree)  # new files too: a lane that forgot `git add` would land nothing
@@ -5080,7 +5723,7 @@ def cmd_land(a):
         else:
             die("main kept moving: try again", 3)
         if bound:
-            for what in LIMITS:
+            for what in LIMIT_REASON:
                 counted(*bound, what, add=False)
     if bound and not followup and not lane.get("keepOpen"):
         print(f"{bound[1]} stays open for more landings: `flow lane report ok --summary \"...\"` when it is done "
@@ -5429,7 +6072,8 @@ def glob_re(pattern):
 
 def load_rules(root):
     """The project's own rules (flow.json "rules"), so the flow tool itself never needs editing.
-    Line rule: {id, severity, pattern, message, paths?, except?, unless?, unlessPrev?}; with multiline: true the
+    Line rule: {id, severity, pattern, message, paths?, except?, unless?, unlessPrev?, on?}; on: "removed" checks
+    the lines a change takes out instead of the ones it adds (a deleted assertion); with multiline: true the
     pattern runs over the whole file and a match counts when an added line is within 2 lines of it.
     File rule: {id, severity, mustMatch, message, paths?, except?}.
     Returns compiled rules; a broken rule is itself an error finding."""
@@ -5452,6 +6096,7 @@ def load_rules(root):
                 "unlessPrev": re.compile(r["unlessPrev"]) if "unlessPrev" in r else None,
                 "multiline": bool(r.get("multiline")),
                 "must": re.compile(r["mustMatch"], re.M) if "mustMatch" in r else None,
+                "on": r.get("on", "added"),
             })
         except Exception as e:
             finding("ERROR", src, 0, "rules", f"rule '{rid}' is invalid: {e}")
@@ -5460,7 +6105,7 @@ def load_rules(root):
 
 def apply_rules(rules, path, text, added):
     for r in rules:
-        if not any(g.match(path) for g in r["paths"]) or any(g.match(path) for g in r["except"]):
+        if r["on"] == "removed" or not any(g.match(path) for g in r["paths"]) or any(g.match(path) for g in r["except"]):
             continue
         if r["pattern"] and r["multiline"]:
             for m in r["pattern"].finditer(text):
@@ -5627,6 +6272,21 @@ def cmd_check(a):
 
     run_checks(root, base, added_by_file)
 
+    weak = builtin("tests-weakened")
+    taken = [r for r in rules if r["on"] == "removed" and r["pattern"]]
+    if weak or taken:
+        gone_files = [f for f in git_out(["diff", "--name-only", "--diff-filter=D", base], root).splitlines() if f]
+        for f in dict.fromkeys(files + gone_files):
+            if weak:
+                for ln, text in weakened(root, base, f):
+                    finding(weak, f, 0, "tests-weakened", f"line {ln} before: {text}. If it is right, say why in your report")
+            hits = [r for r in taken if any(g.match(f) for g in r["paths"]) and not any(g.match(f) for g in r["except"])]
+            if hits:
+                for ln, line in removed_lines(root, base, f).items():
+                    for r in hits:
+                        if not is_comment(line) and r["pattern"].search(line) and not (r["unless"] and r["unless"].search(line)):
+                            finding(r["sev"], f, 0, r["id"], f"line {ln} before (removed): {r['msg']}")
+
     types = "type check skipped: no luau files changed"
     if luau:
         ok, msg = setup(root)
@@ -5720,6 +6380,7 @@ def main():
     s.add_argument("--all", action="store_true", help="serve every slot's stage")
     s.add_argument("--no-open", action="store_true", help="don't open places Studio doesn't have open yet")
     s.add_argument("--quiet", action="store_true", help="no toast notification")
+    s.add_argument("--low-memory", action="store_true", help=f"open Studios even with under {LOW_MEMORY_GB} GB RAM free")
     s.set_defaults(fn=cmd_up)
     s = sub.add_parser("slot", help="list slots, or add/update one (saved in flow.json) and serve it")
     s.add_argument("name", nargs="?")
@@ -5748,6 +6409,7 @@ def main():
     s.add_argument("slots", nargs="*", help="slot names")
     s.add_argument("--all", action="store_true", help="every slot's place")
     s.add_argument("--force", action="store_true", help="open it even when a Studio already has it")
+    s.add_argument("--low-memory", action="store_true", help=f"open it even with under {LOW_MEMORY_GB} GB RAM free")
     s.set_defaults(fn=cmd_open)
     s = sub.add_parser("pin", help="pin this project's rokit.toml to the latest flow release (or VERSION)")
     s.add_argument("version", nargs="?")
@@ -5812,7 +6474,9 @@ def main():
     job_options(s)
     s.set_defaults(fn=cmd_luau)
     s = sub.add_parser("test", help="run DevTest specs in a slot's Studio with this worktree's code")
-    s.add_argument("targets", nargs="+", metavar="target", help="Spec, \"Spec.case name\" or all")
+    s.add_argument("targets", nargs="*", metavar="target", help="Spec, \"Spec.case name\" or all")
+    s.add_argument("--new-vs-base", action="store_true", help="run the cases this branch added on its merge base: each "
+                   "must fail there (else VACUOUS); `flow lane report ok` asks for it")
     s.add_argument("--repeat", type=int, default=1, help="run the targets this many times, report passes per case")
     s.add_argument("--keep-play", action="store_true", help="leave play running and hold the slot")
     s.add_argument("--timeout", type=float, help="seconds without progress (default 300, flow.json devtest.timeout)")
@@ -5847,14 +6511,20 @@ def main():
     s.add_argument("--slots", nargs="*", default=[], help="which slots (default: the ones that run now, else all)")
     s.add_argument("--off", action="store_true", help="end it")
     s.set_defaults(fn=cmd_allow)
-    s = sub.add_parser("run", help="parallel runs: start <run file>, list, close <run>")
-    s.add_argument("action", choices=["start", "list", "close"])
+    s = sub.add_parser("run", help="parallel runs: check <run file> (the plan against slots, files, cases), start <run "
+                       "file>, list, close <run>")
+    s.add_argument("action", choices=["check", "start", "list", "close"])
     s.add_argument("target", nargs="?", help="the run file, or the run to close")
     s.set_defaults(fn=cmd_run)
     s = sub.add_parser("lane", help="a run's lane: start <run> <lane>, note, report ok|needs_human|failed, stop, block, "
-                       "retry, show")
-    s.add_argument("action", choices=["start", "note", "report", "stop", "block", "retry", "show"])
+                       "retry, show, allow-land (the coordinator lets it land before its gates)")
+    s.add_argument("action", choices=["start", "note", "report", "stop", "block", "retry", "show", "allow-land"])
     s.add_argument("args", nargs="*")
+    s.add_argument("--test", action="append", help="report: a step only a person can judge (feel, look), for the run "
+                   "report's Test in Studio list; repeat it")
+    s.add_argument("--unmapped", help="report ok: why some accept items have no case")
+    s.add_argument("--vacuous-ok", help="report ok: why a new case may pass on base (\"nothing breaks when X\")")
+    s.add_argument("--unchecked", help="report ok: why a case didn't run (5/5 for new ones) or wasn't run on base")
     s.add_argument("--take", action="store_true", help="start: take the lane over from another worktree")
     s.add_argument("--summary", help="report: what happened, in a line or two; block: what it needs")
     s.add_argument("--details", help="report: a JSON file")
@@ -5910,6 +6580,9 @@ def main():
     slot_option(s)
     s.add_argument("--json", action="store_true", help="machine-readable")
     s.set_defaults(fn=cmd_studio)
+    s = sub.add_parser("hook", help="`flow hook stop`: Claude Code's Stop hook for lane sessions (JSON on stdin)")
+    s.add_argument("event", choices=["stop"])
+    s.set_defaults(fn=cmd_hook)
     s = sub.add_parser("check")
     s.add_argument("files", nargs="*")
     s.add_argument("--base")
