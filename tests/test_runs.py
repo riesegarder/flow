@@ -169,7 +169,7 @@ def test_gates_open_when_the_lane_before_landed(world):
     rc, out, err = world.flow(one, "land")
     assert rc == 0 and "landed" in out and "stays open" in out, out + err
     assert world.flow(two, "gate")[0] == 3  # a landing isn't the end of a lane: its report is
-    rc, out, err = world.flow(one, "lane", "report", "ok", "--summary", "done")
+    rc, out, err = world.flow(one, "lane", "report", "ok", "--summary", "done", "--unmapped", "a test lane")
     assert rc == 0 and "landed: " in out, out + err
     out, err = p.communicate(timeout=240)
     assert p.returncode == 0 and "open" in out, err
@@ -230,6 +230,8 @@ def test_a_quiet_lane_is_stuck_once(world):
 def test_a_coordinator_is_woken_by_events(world):
     start_run(world)
     tree = lane(world, "one")
+    rc, out, _ = world.flow(world.main, "board", "--wait-event", "--timeout", "0.05")
+    assert "lane keeper ready" in out and "lane three ready" in out  # not started yet: the coordinator starts them
     p = world.start(world.main, "board", "--wait-event", "--timeout", "2")
     time.sleep(3)
     assert p.poll() is None
@@ -264,7 +266,7 @@ def test_a_lane_lands_in_steps_and_ends_with_its_report(world):
         assert rc == 0 and "landed" in out, out + err
     assert entry(world, "one")["state"] == "coding" and len(entry(world, "one")["landed"]) == 2
     commit(one, "step-c.luau")
-    rc, out, _ = world.flow(one, "lane", "report", "ok", "--summary", "a and b")
+    rc, out, _ = world.flow(one, "lane", "report", "ok", "--summary", "a and b", "--unmapped", "a test lane")
     assert rc == 0 and "1 commit(s) of one's branch aren't on main" in out
     assert entry(world, "one")["state"] == "landed"
     rc, out, err = world.flow(one, "land")  # a follow-up after the report
@@ -516,9 +518,9 @@ def test_the_report_has_every_lane(world):
     start_run(world)
     tree = lane(world, "one")
     world.flow(tree, "test", "Good")
-    assert world.flow(tree, "lane", "report", "ok", "--summary", "works")[0] == 0
+    assert world.flow(tree, "lane", "report", "ok", "--summary", "works", "--unmapped", "a test lane")[0] == 0
     out = world.flow(world.main, "report", "r1")[1]
-    assert "## one: landed" in out and "1 test runs (0 red)" in out and "Report: ok: works" in out and "## review: planned" in out
+    assert "## one: landed" in out and "1 test runs (0 red)" in out and "Report ok: works" in out and "## review: planned" in out and "| one | landed | ok |" in out
 
 
 # ------------------------------------------------------------- captures

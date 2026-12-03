@@ -4317,7 +4317,7 @@ def plan_check(spec, name):
     specs = repo_specs(root)
     files = {l: lane_files(root, lanes[l], tracked) for l in lanes}
     for l in workers:
-        if not lanes[l].get("files"):
+        if "files" not in lanes[l]:
             out.append(("warn", f"{l}: no `files` list: flow can't see which lanes edit the same files"))
     names = list(workers)
     for i, a in enumerate(names):
@@ -5799,9 +5799,10 @@ def land_checks(a, tree, bound):
         print("WARNING: no land checks: flow.json \"land\": {\"checks\": [...]} names the project's own (lint, types)")
     for cmd in dict.fromkeys(checks):
         print(f"check: {cmd}")
-        with busy(cmd):
+        with busy(cmd):  # plain output: a spinner's frames would bury the one line that says what failed
             p = subprocess.run(cmd, cwd=tree, shell=True, capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", creationflags=NO_WINDOW)
+                               errors="replace", creationflags=NO_WINDOW,
+                               env={**os.environ, "FLOW_NO_SPINNER": "1", "NO_COLOR": "1"})
         if p.returncode != 0:
             text = (p.stdout + p.stderr).strip()
             print(text[-4000:])
