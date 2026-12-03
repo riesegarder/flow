@@ -1641,22 +1641,41 @@ def save_leases(l):
     write_json(LEASES, l)
 
 
+_MY_START = []
+
+
+def my_start():
+    """This process's start time, once (proc_start asks Windows)."""
+    if not _MY_START:
+        _MY_START.append(proc_start(os.getpid()))
+    return _MY_START[0]
+
+
 @contextlib.contextmanager
 def lease_lock():
     """One claim at a time: three sessions running `flow doctor` at once all claimed the same slot."""
     path = HERE / "leases.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     end = time.time() + 20
+    me = json.dumps({"pid": os.getpid(), "started": my_start()}).encode()
     while True:
         try:
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, me)
+            finally:
+                os.close(fd)
             break
         except (FileExistsError, PermissionError):  # PermissionError: it is being deleted right now
             try:
-                if time.time() - path.stat().st_mtime > 30:  # left by a flow that was killed
-                    path.unlink(missing_ok=True)
+                held = path.read_bytes()
+                owner = json.loads(held) if held else None
+                # left by a flow that was killed: its owner is gone (or, from an older flow, it's old)
+                if (owner and not owner_alive(owner)) or time.time() - path.stat().st_mtime > 30:
+                    if path.read_bytes() == held:
+                        path.unlink(missing_ok=True)
                     continue
-            except OSError:
+            except (OSError, ValueError):
                 pass
             if time.time() > end:
                 die(f"the slot leases are locked by another flow ({path}); try again")
@@ -4735,7 +4754,8 @@ def land_checks(a, tree, bound, specs):
         die(f"not landed: {what}", 1)
 
     checks = project()["land"]["checks"] + (run_spec(bound[0]).get("checks", []) if bound else [])
-    if checks and not (tree / "sourcemap.json").exists() and (tree / "default.project.json").exists():
+    if (checks and not (tree / "sourcemap.json").exists() and (tree / "default.project.json").exists()
+            and shutil.which("rojo")):
         ok, msg = setup(tree)  # a new worktree: the checks would fail on the missing sourcemap, not on the code
         print(msg if ok else f"setup failed: {msg}")
     if not checks:

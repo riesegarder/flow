@@ -369,3 +369,11 @@ def test_studio_check_with_no_exe(world):
     world.fail(initialize=["always:crash"])
     rc, out, _ = world.flow(world.main, "studio", "check")
     assert rc == 4 and "no StudioMCP.exe answers" in out
+
+
+def test_a_lock_left_by_a_killed_flow_is_taken_over(world):
+    gone = subprocess.Popen([sys.executable, "-c", "pass"], creationflags=0x08000000 if os.name == "nt" else 0)
+    gone.wait()
+    world.write_state("leases.lock", {"pid": gone.pid, "started": 1})  # fresh, but its owner is dead
+    rc, out, err = luau(world, world.session("a"))
+    assert rc == 0, err  # not "locked by another flow" after 20 s
