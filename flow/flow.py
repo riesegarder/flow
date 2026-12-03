@@ -45,7 +45,7 @@ from flowui import busy
 
 print = flowui.say  # colored output, plain when piped
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: no subprocess ever pops up a console window
 
@@ -96,6 +96,7 @@ GRANT = HERE / "grant.json"  # the user's word that sessions may bring slots up 
 NOTICE = HERE / "notice.json"  # the user was told that nothing reaches Studio: {at, msg}
 RUNS = HERE / "runs"  # one folder per run: run.json, state.json and a journal per lane
 LAND = HERE / "land"  # landings waiting their turn, like the queue
+LAND_HOLD = HERE / "land-hold.json"  # the coordinator held the landings: {at, except: [lanes that still go]}
 HEALTH = HERE / "main-health.json"  # the last `flow health`: DevTest all on main
 OWED = HERE / "specs-owed.json"  # landings that skipped their specs (`flow land --no-studio`), until they pass
 HOLD_MINUTES = 30  # a session's hold on a slot ends after this long without a push or a job
@@ -112,9 +113,15 @@ def run(cmd, cwd=None, check=False, label=None):
 
 
 def die(msg, code=1):
-    sys.stdout.flush()  # what was printed before comes first, also when piped
-    body = flowui.hl(msg) if flowui.use_color(sys.stderr) else msg
-    sys.stderr.write(f"{flowui.prefix(sys.stderr)} {body}\n")
+    try:
+        sys.stdout.flush()  # what was printed before comes first, also when piped
+    except (OSError, ValueError):
+        flowui.gone(sys.stdout)
+    try:
+        body = flowui.hl(msg) if flowui.use_color(sys.stderr) else msg
+        sys.stderr.write(f"{flowui.prefix(sys.stderr)} {body}\n")
+    except (OSError, ValueError):
+        flowui.gone(sys.stderr)
     sys.exit(code)
 
 
@@ -315,17 +322,21 @@ def sync_with_main(tree):
         return True, "branch has everything in local main"
     before = run(["git", "rev-parse", "--short", "HEAD"], cwd=tree).stdout.strip()
     old = own_commits(tree)
-    p = run(["git", "rebase", "--autostash", "main"], cwd=tree)
-    out = p.stdout + p.stderr
-    if p.returncode != 0:
-        run(["git", "rebase", "--abort"], cwd=tree)  # no-op when the rebase never started
-        return False, (f"branch is {n} commit(s) behind local main and `git rebase main` hit conflicts "
-                       "(aborted, nothing changed)")
+    conflicts, error, out = rebase_on_main(tree, autostash=True)
+    if conflicts:
+        return False, (f"branch is {n} commit(s) behind local main and `git rebase main` conflicts in "
+                       f"{', '.join(conflicts)} (aborted, nothing changed)")
+    if error:
+        return False, f"branch is {n} commit(s) behind local main and couldn't be rebased: {error}"
     after = run(["git", "rev-parse", "--short", "HEAD"], cwd=tree).stdout.strip()
     note = " (autostash had conflicts: check `git stash list`)" if "conflict" in out.lower() else ""
     new = {subj: h for h, subj in own_commits(tree)}
     hashes = "".join(f"\n       {h} -> {new.get(subj, 'already in main')}  {subj}" for h, subj in old)
-    return True, f"branch was {n} commit(s) behind local main: rebased onto main ({before} -> {after}){note}{hashes}"
+    bound = bound_lane(tree)
+    if bound:
+        journal(*bound, event="rebased", old=before, new=after, behind=n)
+    return True, (f"REBASED: this branch was {n} commit(s) behind local main, so flow rebased it onto main ({before} -> "
+                  f"{after}): its commit hashes changed{note}{hashes}")
 
 
 def own_commits(tree):
@@ -1281,7 +1292,8 @@ def cmd_up(a):
         targets = names or [pick_slot(cfg, None)[0]]
     if a.tree and len(targets) > 1:
         die("--tree serves one worktree: give one slot")
-    may_start("up", targets)
+    targets = may_start("up", targets) or targets
+    memory_warning(", before more Studios open")
     check_origin(main_checkout())
     up_slots(targets, tree=a.tree, base=a.base, quiet=a.quiet, open_studio=not a.no_open)
 
@@ -2206,7 +2218,8 @@ def cmd_open(a):
     else:
         check_slots(cfg, names)
         targets = names or [pick_slot(cfg, None)[0]]
-    may_start("open", targets)
+    targets = may_start("open", targets) or targets
+    memory_warning(", before more Studios open")
     if is_agent() and not all(can_open(cfg, x) for x in targets):
         die("a Studio may already have it open: flow can't see every open place", 3)
     open_places(cfg, targets, force=a.force)
@@ -2618,7 +2631,7 @@ def synced_source():
         if not synced:
             die(f"{msg}. Studio would run old code: resolve the rebase first "
                 "(`git rebase main`, fix conflicts, `git rebase --continue`), then push again.", 2)
-        if "rebased" in msg:
+        if msg.startswith("REBASED"):
             print(msg)
     return src
 
@@ -2842,11 +2855,11 @@ def sick(slot):
     return e if e and time.time() < e["next"] else None
 
 
-def mark_sick(slot, error):
+def mark_sick(slot, error, pause=None):
     with lease_lock():
         all_ = load_json(SICK, {})
         old = all_.get(slot) or {"since": time.time(), "tries": 0}
-        pause = SICK_BACKOFF[min(old["tries"], len(SICK_BACKOFF) - 1)]
+        pause = pause or SICK_BACKOFF[min(old["tries"], len(SICK_BACKOFF) - 1)]
         all_[slot] = {"since": old["since"], "tries": old["tries"] + 1, "next": time.time() + pause, "error": str(error)}
         write_json(SICK, all_)
     studio_log(f"{slot} is sick: {error}; tried again in {pause}s")
@@ -2898,17 +2911,25 @@ def may_start(cmd, targets):
         die(f"`flow {cmd}` is a manual command for the user, unless they allow it: when they said so in this session, "
             f"record it with `flow allow up --said \"<their words>\"`. Otherwise ask them to run `flow {cmd}`.", 4)
     cfg = config()
+    start, why = [], []
     for slot in targets:
         _, _, running, n = slot_report(cfg, slot)
-        if running and not n and cmd == "up":
-            die(f"{slot}'s server is up but no open Studio has its place: `flow open {slot}` opens it and keeps "
-                "the server", 2)
-        if n or (running and cmd == "up"):
-            die(f"{slot} is already up: starting it again would disconnect its Studio", 2)
         lease = leases().get(slot)
-        if lease and lease_live(lease) and not same_path(lease["tree"], toplevel()):
-            die(f"{slot} is in use by {holder(lease)}", 2)
-    note_started(targets, cfg)
+        if running and not n and cmd == "up":
+            why.append(f"{slot}'s server is up but no open Studio has its place: `flow open {slot}` opens it and keeps "
+                       "the server")
+        elif n or (running and cmd == "up"):
+            why.append(f"{slot} is already up: starting it again would disconnect its Studio")
+        elif lease and lease_live(lease) and not same_path(lease["tree"], toplevel()):
+            why.append(f"{slot} is in use by {holder(lease)}")
+        else:
+            start.append(slot)
+    if not start:
+        die("; ".join(why), 2)
+    for line in why:  # the others still start: one slot's state doesn't stop the rest
+        print(f"skipped: {line}")
+    note_started(start, cfg)
+    return start
 
 
 def note_started(targets, cfg):
@@ -3031,15 +3052,16 @@ def can_open(cfg, slot):
         return not studio_processes()
 
 
-def acquire(what, tree, want=None, wait=True, first=False, avoid=()):
+def acquire(what, tree, want=None, wait=True, first=False, avoid=(), arrived=None):
     """Take a slot for one job, queueing when none is free. Returns (slot, job id). Sick slots and the ones in avoid
-    are left alone. first: a landing's job, ahead of the others."""
+    are left alone. first: a landing's job, ahead of the others. arrived: when the job first queued (time_ns), so a
+    job that tried a slot that didn't answer keeps its place."""
     if want:
         pick_slot(config(), want)
     pid = os.getpid()
     me = {"id": os.urandom(4).hex(), "what": what, "tree": str(tree), "slot": want, "pid": pid,
           "started": proc_start(pid), "at": time.time(), "first": first}
-    path = QUEUE / f"{time.time_ns():020d}-{pid}.json"
+    path = QUEUE / f"{arrived or time.time_ns():020d}-{pid}.json"
     begun, seen, shown, tried = time.time(), 0, None, 0
     try:
         write_json(path, me)
@@ -3306,7 +3328,9 @@ def run_luau(mcp, sid, code, dm="Edit", timeout=120):
     return value
 
 
-EXIT = {"unreachable": 4, "lost": 4, "refused": 4, "busy": 3, "stale": 5}
+EXIT = {"unreachable": 4, "lost": 4, "refused": 4, "slow": 4, "busy": 3, "stale": 5}
+SLOW_PAUSES = tuple(float(x) for x in (os.environ.get("FLOW_SLOW_PAUSES") or "2 4 8").split())  # asking a slow Studio again
+SLOW_BACKOFF = 15  # seconds a slot whose Studio answered too slowly is left alone (a gone one: SICK_BACKOFF)
 
 
 @contextlib.contextmanager
@@ -3319,9 +3343,9 @@ def job_studio(what, a, fresh=False, src=None, first=False):
     src = src or synced_source()
     if is_stage(src):
         die("run this in your session's own worktree, not a stage", 2)
-    avoid = set()
+    avoid, arrived, begun, missed = set(), time.time_ns(), time.time(), []
     while True:
-        slot, job = acquire(what, src, a.slot, not a.no_wait, first, avoid)
+        slot, job = acquire(what, src, a.slot, not a.no_wait, first, avoid, arrived)  # a retry keeps its place
         LAST.update(slot=slot, job=job)
         mcp = StudioMCP()
         try:
@@ -3331,8 +3355,9 @@ def job_studio(what, a, fresh=False, src=None, first=False):
             except (StudioError, OSError) as e:
                 kind = getattr(e, "kind", "unreachable")
                 studio_log(f"{what} on {slot}: {e}")
+                missed.append(slot)
                 if kind not in ("busy", "stale"):
-                    mark_sick(slot, e)
+                    mark_sick(slot, e, SLOW_BACKOFF if kind == "slow" else None)
                     if a.no_wait:
                         die(f"{slot}: {e}", EXIT[kind])
                     print(f"{slot}: {e}; " + ("trying again" if a.slot else "trying another slot"))
@@ -3343,6 +3368,11 @@ def job_studio(what, a, fresh=False, src=None, first=False):
                 print(f"{slot}: {e}; trying another slot")
                 continue
             mark_well(slot)
+            waited = time.time() - begun
+            if waited > 20:
+                LAST["waited"] = round(waited)
+                print(f"{slot}: started after {waited:.0f}s waiting" + (
+                    f" ({len(missed)} slot(s) didn't answer first: {', '.join(missed)})" if missed else " for a free slot"))
             try:
                 yield mcp, sid, slot, job, in_play, value
             except StudioError as e:
@@ -3359,6 +3389,20 @@ def ready_studio(mcp, src, slot, job, fresh):
     sinfo = config()["slots"][slot]
     held = leases().get(slot, {}).get("kind") == "hold"
     ids = mcp.studios_for(sinfo["placeId"])
+    if not ids and studio_connected(sinfo["port"]):
+        # Rojo still has this Studio: it is slow to answer (a busy machine), not gone. Ask again before giving up.
+        begun = time.time()
+        for pause in SLOW_PAUSES:
+            time.sleep(pause)
+            if pause == SLOW_PAUSES[-1]:
+                mcp.restart()
+            ids = mcp.studios_for(sinfo["placeId"])
+            if ids:
+                studio_log(f"{slot} answered after {time.time() - begun:.0f}s (slow, not gone)")
+                break
+        if not ids:
+            raise StudioError(f"{sinfo['label']}'s Studio is connected to Rojo but didn't answer flow's MCP for "
+                              f"{time.time() - begun:.0f}s (a slow or busy machine)", "slow")
     if not ids:
         raise StudioError(f"no open Studio has {sinfo['label']} (or Studio's MCP server is off)", "unreachable")
     sid = ids[0]
@@ -3508,6 +3552,13 @@ def devtest_cases(result):
     return out
 
 
+def failing(result):
+    """What one run of a target failed with: its failed cases and their errors, or its own error."""
+    if result.get("error"):
+        return (("error", str(result["error"])),)
+    return tuple(sorted((c["name"], c["error"] or "") for c in devtest_cases(result) if not c["pass"] and not c["skipped"]))
+
+
 def devtest_tally(runs):
     """Every case over all runs: {name: {passes, runs, skipped, errors, seconds}}."""
     out = {}
@@ -3628,7 +3679,7 @@ def run_tests(a, what, src=None, first=False):
         red = [n for n in got["failed"] if n.split(".", 1)[0] in {x.split(".", 1)[0] for x in own}]
         ran = any(t.split(".", 1)[0] in {x.split(".", 1)[0] for x in own} or t == "all" for t in a.targets)
         if red or (ran and got["ok"]):
-            counted(*bound, "redTests", add=bool(red))
+            counted(*bound, "redTests", add=bool(red), at=head(src or toplevel()))
     return got
 
 
@@ -3682,17 +3733,27 @@ def run_targets(a, what, src, first):
     known = quarantine(src or toplevel())
     with job_studio(what, a, fresh=True, src=src, first=first) as (mcp, sid, slot, job, in_play, stamp):
         since = int(time.time()) if in_play else 0
-        data = {"job": job, "slot": slot, "stamp": stamp, "targets": a.targets, "repeat": a.repeat, "at": start}
+        code = src or toplevel()  # after the job's own rebase: the code that runs
+        tree = None if changed_files_of(code) else git_out(["rev-parse", "HEAD^{tree}"], code) or None
+        data = {"job": job, "slot": slot, "stamp": stamp, "targets": a.targets, "repeat": a.repeat, "at": start,
+                "tree": tree}
         try:
             if not in_play:
                 start_play(mcp, sid, slot, job)
             devtest_ready(mcp, sid, stamp)
             try:
+                done = set()  # targets that failed the same way twice in a row: more repeats show nothing new
                 for i in range(a.repeat):
                     for target in a.targets:
+                        if target in done:
+                            continue
                         runs.append({"target": target, **devtest_run(mcp, sid, target, stamp, timeout)})
                         if a.repeat > 1:
                             print(f"run {i + 1}/{a.repeat} of {target}: {runs[-1].get('summary') or runs[-1].get('error') or 'done'}")
+                            mine = [r for r in runs if r["target"] == target]
+                            if len(mine) >= 2 and failing(mine[-1]) and failing(mine[-1]) == failing(mine[-2]):
+                                done.add(target)
+                                print(f"{target} failed the same way twice in a row: no more runs of it")
                 for name in retry_cases(runs, known, a):
                     print(f"{name} failed: running it once more")
                     try:
@@ -3722,6 +3783,8 @@ def run_targets(a, what, src, first):
     if not sum(t["runs"] for t in tally.values()) and not errors:
         errors.append("no case ran" + (": every one was skipped" if tally else ""))
     skipped = sum(t["skipped"] > 0 for t in tally.values())
+    if not failed and not errors:  # a landing of exactly this tree trusts it
+        write_json(path, {**load_json(path, {}), "ok": True})
     return {**data, "ok": not failed and not errors, "cases": tally, "failed": failed, "errors": errors, "flaky": flaky,
             "quarantined": {n: t for n, t in red.items() if n in known}, "skipped": skipped,
             "passed": len(tally) - len(red) - skipped, "leave": quarantine_streaks(tally, known), "console": lines,
@@ -4074,11 +4137,16 @@ def which_lane(args, need=True):
     return bound
 
 
-def counted(name, lane, what, add=True):
-    """Count a failed attempt (add=False: one that worked starts over). Past its limit the lane is blocked."""
+def counted(name, lane, what, add=True, at=None):
+    """Count a failed attempt (add=False: one that worked starts over). Past its limit the lane is blocked. at: the
+    commit it failed on; failing again on the same commit (another slot, a repeat) counts once."""
     spec = run_spec(name)
     limit = {**LIMITS, **spec.get("limits", {}), **spec["lanes"][lane].get("limits", {})}[what]
     with lane_edit(name, lane) as e:
+        last = e.setdefault("countedAt", {})
+        if add and at and last.get(what) == at:
+            return
+        last[what] = at if add else None
         n = e.setdefault("counts", {})[what] = e.get("counts", {}).get(what, 0) + 1 if add else 0
         at = e["state"]
     if add and n >= limit and at == "coding":
@@ -4167,6 +4235,30 @@ def cmd_run(a):
     bare = [l for l, c in spec["lanes"].items() if not c.get("specs") and not c.get("accept") and not c.get("keepOpen")]
     if bare:
         print(f"WARNING: no specs and no accept: {', '.join(bare)}. Nothing proves these lanes' work")
+    for other in open_runs():
+        if other != name and time.time() - max([run_state(other).get("started") or 0] + [
+                last_sign(other, l, lane_entry(run_state(other), l)) for l in run_spec(other)["lanes"]]) > QUIET_RUN_HOURS * 3600:
+            print(f"WARNING: run {other} is still open but quiet for over {QUIET_RUN_HOURS}h: `flow run close {other}`")
+    g = grant()
+    if g:
+        print(f"a grant is running: {show_grant(g)}. `flow allow up --said ...` replaces it, `flow allow --off` ends it")
+    if before is None and spec.get("discord"):
+        discord_on(spec["discord"])
+
+
+QUIET_RUN_HOURS = 12
+
+
+def discord_on(d):
+    """The run file's Discord thread: posting on for the whole run, from here, so no lane has to turn it on."""
+    thread, hours = d.get("thread"), d.get("hours", 16)
+    if not shutil.which("ctx"):
+        print("WARNING: the run file asks for Discord but `ctx` isn't installed here: nothing will be posted")
+        return
+    p = subprocess.run(["ctx", "post", "--on", f"{hours:g}h", *(["--thread", thread] if thread else [])],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+    said = (p.stdout + p.stderr).strip()
+    print(f"discord: {said}" if p.returncode == 0 else f"WARNING: `ctx post --on` failed, nothing will be posted: {said}")
 
 
 # ---------------- lanes
@@ -4201,6 +4293,10 @@ def cmd_lane(a):
                 if ids not in e["sessions"]:
                     e["sessions"].append(ids)
         journal(name, lane, event="session", tree=str(tree), branch=branch, session=session_ids())
+        if (not (tree / "sourcemap.json").exists() and (tree / "default.project.json").exists() and shutil.which("rojo")
+                and not served_by_a_slot(tree)):
+            ok, msg = setup(tree)  # a new worktree has no sourcemap: every check would fail on that, not on the code
+            print(msg if ok else f"WARNING: setup failed: {msg}")
         lane_card(name, lane)
         return
     if a.action == "note":
@@ -4231,7 +4327,17 @@ def cmd_lane(a):
             set_state(name, lane, "blocked", "needs_human", a.summary.strip())
         elif status == "failed" and e["state"] in ("coding", "blocked"):
             set_state(name, lane, "stopped", a.summary.strip())
+        elif status == "ok" and e["state"] == "coding" and not run_spec(name)["lanes"][lane].get("keepOpen"):
+            set_state(name, lane, "landed", "reported ok")  # done: the gates of the lanes after it open
         print(f"{lane}: reported {status}")
+        landed = e.get("landed") or []
+        if landed:
+            print("landed: " + ", ".join(f"{x['from'][:7]}..{x['to'][:7]}" for x in landed))
+        tree = e.get("tree")
+        ahead = count(tree, "main..HEAD") if status == "ok" and tree and Path(tree).exists() else 0
+        if ahead:
+            print(f"WARNING: {ahead} commit(s) of {lane}'s branch aren't on main: they don't land unless you `flow land` "
+                  "them (a done lane may still land a follow-up)")
     elif a.action in ("stop", "block"):
         if not (a.reason or "").strip():
             die(f"flow lane {a.action} needs --reason")
@@ -4275,10 +4381,13 @@ def line_text(l):
     if l.get("event") == "session":
         return f"{head} session in {Path(l['tree']).name} ({l['branch']})"
     if l.get("event") == "landed":
-        return f"{head} landed {l['from'][:7]}..{l['to'][:7]}"
+        return f"{head} landed {l['from'][:7]}..{l['to'][:7]}" + (" (follow-up)" if l.get("followup") else "")
+    if l.get("event") == "rebased":
+        return f"{head} flow rebased the branch onto main ({l['old']} -> {l['new']}, {l['behind']} behind): hashes changed"
     where = f" on {l['slot']}" if l.get("slot") else ""
     return (f"{head} {l.get('cmd', l.get('event', '?'))}: " + ("ok" if not l.get("code") else f"exit {l['code']}")
-            + f"{where}, {l.get('seconds', 0):.0f}s" + (f", {l['note']}" if l.get("note") else ""))
+            + f"{where}, {l.get('seconds', 0):.0f}s" + (f" ({l['waited']}s of it waiting for a slot)" if l.get("waited") else "")
+            + (f", {l['note']}" if l.get("note") else ""))
 
 
 def next_step(name, lane, e, spec):
@@ -4289,7 +4398,7 @@ def next_step(name, lane, e, spec):
     if e["state"] == "stopped":
         return "stopped: its branch stays for review"
     if e["state"] == "landed":
-        return "landed: nothing left"
+        return "done (reported ok): nothing left; a small follow-up may still `flow land`"
     tree = e.get("tree")
     if not tree or not Path(tree).exists():
         return f"its worktree is gone: make one from {e.get('branch')} and `flow lane start {name} {lane}` there"
@@ -4305,6 +4414,9 @@ def next_step(name, lane, e, spec):
     if tests and tests[-1].get("code"):
         return f"its last `flow {tests[-1]['cmd'][:60]}` failed (exit {tests[-1]['code']}): fix that"
     ahead = count(tree, "main..HEAD")
+    if not ahead and e.get("landed"):
+        return (f"landed {len(e['landed'])} time(s), nothing left on the branch: the next step, or `flow lane report ok "
+                "--summary \"...\"` when the lane is done")
     if not ahead:
         return "nothing committed yet: build it from its brief"
     return f"{ahead} commit(s) not on main: finish the acceptance list, `flow test`, then `flow land`"
@@ -4437,24 +4549,65 @@ def board(name):
                                     if l.get("event") == "note"), None) if lane_now(e) not in ("landed", "stopped") else None,
                       "accept": spec["lanes"][lane].get("accept", [])})
     cfg, ls = config(), leases()
+    trees = {}  # worktree -> its lane: the app reuses old folder names, so a folder says nothing about the lane
+    for x in open_runs():
+        for lane, e in run_state(x)["lanes"].items():
+            if e.get("tree"):
+                trees[os.path.normcase(str(Path(e["tree"]).resolve()))] = lane
+
+    def who(tree):
+        lane = trees.get(os.path.normcase(str(Path(tree).resolve())))
+        return f"lane {lane} ({Path(tree).name})" if lane else Path(tree).name
+
     slots = []
     for slot in cfg["slots"]:
         _, info, running, n = slot_report(cfg, slot)
         lease = ls.get(slot)
         bad = load_json(SICK, {}).get(slot)
         slots.append({"slot": slot, "up": running, "connected": bool(n), "sick": bad["error"] if bad else None,
+                      "sickSince": bad["since"] if bad else None,
                       "aloneSince": (info or {}).get("alone") if alone_note(slot, info, n, running) else None,
                       "job": lease["what"] if job_live(lease) else None,
                       "jobSince": lease["at"] if job_live(lease) else None,
-                      "heldBy": Path(lease["tree"]).name if lease and lease_live(lease) else None})
+                      "heldBy": who(lease["tree"]) if lease and lease_live(lease) else None})
     with lease_lock():
         queued, landing = waiting(), waiting(LAND)
     health = load_json(HEALTH, None)
-    return {"run": name, "lanes": lanes, "slots": slots, "queue": [f"{e['what']} ({Path(e['tree']).name})" for e in queued],
-            "landing": [Path(e["tree"]).name for e in landing], "health": health,
+    return {"run": name, "lanes": lanes, "slots": slots, "queue": [f"{e['what']} ({who(e['tree'])})" for e in queued],
+            "landing": [who(e["tree"]) + (" landing now" if e.get("turn") else "") for e in landing],
+            "landingHold": landing_hold(), "health": health, "host": host_memory(),
             "notice": load_json(NOTICE, None), "quarantine": sorted(quarantine(main_checkout())),
             "owed": load_json(OWED, []),
             "grant": {k: grant()[k] for k in ("max", "until", "said")} if grant() else None}
+
+
+LOW_MEMORY_GB = 2  # under this much free RAM Studios answer slowly and slots look sick
+
+
+def host_memory():
+    """(free GB, total GB) of this machine's RAM, or None where flow can't tell."""
+    if not WINDOWS:
+        return None
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong), ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong), ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+    s = Status()
+    s.dwLength = ctypes.sizeof(Status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+        return None
+    return round(s.ullAvailPhys / 2 ** 30, 1), round(s.ullTotalPhys / 2 ** 30, 1)
+
+
+def memory_warning(more=""):
+    m = host_memory()
+    if m and m[0] < LOW_MEMORY_GB:
+        print(f"WARNING: only {m[0]:g} GB of {m[1]:g} GB RAM free{more}: Studios answer slowly when the machine is this "
+              "full, and slots then look sick. Close a Studio or idle sessions, or set Studio's graphics quality low")
 
 
 def show_board(b):
@@ -4479,6 +4632,14 @@ def show_board(b):
         print(f"  queue: {', '.join(b['queue'])}")
     if b["landing"]:
         print(f"  landing: {', '.join(b['landing'])}")
+    if b.get("landingHold"):
+        print(f"  landings held since {clock(b['landingHold']['at'])}" + (
+            f", except {', '.join(b['landingHold']['except'])}" if b["landingHold"].get("except") else "")
+              + ": `flow landings resume`")
+    if b.get("host"):
+        free, total = b["host"]
+        print(f"  host: {free:g} GB of {total:g} GB RAM free" + (" (LOW: Studios answer slowly, slots look sick)"
+                                                                 if free < LOW_MEMORY_GB else ""))
     h = b["health"]
     if h:
         print(f"  main health at {h['sha'][:7]} ({clock(h['at'])}): " + ("passes" if h["ok"] else f"{len(h['failed'])} failing: "
@@ -4506,8 +4667,12 @@ def one_run(a):
     die("no run is open on this machine" if not runs else f"which run? {', '.join(runs)} (--run)", 2)
 
 
-def board_marks(b):
-    """What an event is: a change in one of these."""
+SLOT_EVENT_AFTER = 10  # minutes a slot stays sick before `--wait-event --lanes` wakes anyone for it
+
+
+def board_marks(b, lanes_only=False):
+    """What an event is: a change in one of these. lanes_only: a slot only counts once it was sick for a while (a
+    busy machine makes slots flap), and a lane going back to work is no event."""
     marks = {}
     for l in b["lanes"]:
         state = l["state"] if l["state"] in ("blocked", "landed", "stopped") else "working"
@@ -4517,7 +4682,8 @@ def board_marks(b):
         if l["report"]:
             marks[f"report of {l['lane']}"] = f"{l['report']['status']}: {l['report']['summary']}"
     for x in b["slots"]:
-        marks[f"slot {x['slot']}"] = "sick: " + x["sick"] if x["sick"] else "ok"
+        long_sick = x["sick"] and time.time() - (x.get("sickSince") or 0) > SLOT_EVENT_AFTER * 60
+        marks[f"slot {x['slot']}"] = "sick: " + x["sick"] if x["sick"] and (long_sick or not lanes_only) else "ok"
     marks["health"] = ", ".join(b["health"]["failed"]) if b["health"] else ""
     marks["notice"] = b["notice"]["msg"] if b["notice"] else ""
     return marks
@@ -4530,11 +4696,14 @@ def cmd_board(a):
         path = run_dir(name) / "seen.json"  # what the coordinator was told: survives the session
         end = time.time() + a.timeout * 60
         while True:
-            marks = board_marks(b)
+            marks = board_marks(b, a.lanes)
             seen = load_kept(path)
             if seen is None:
                 seen = {k: v for k, v in marks.items() if v in ("working", "ok", "")}
             new = [k for k in marks if marks[k] != seen.get(k, "" if not k.startswith(("lane", "slot")) else "working" if k.startswith("lane") else "ok")]
+            if a.lanes:  # a lane back at work, or a slot well again, wakes nobody
+                new = [k for k in new if not (k.startswith("lane") and marks[k] == "working")
+                       and not (k.startswith("slot") and marks[k] == "ok")]
             if new or time.time() > end:
                 write_kept(path, marks)
                 print("event: " + "; ".join(f"{k} {marks[k]}".strip() for k in new) if new else
@@ -4625,49 +4794,177 @@ def refresh_main(main):
     return True
 
 
-def rebase_on_main(tree):
-    """Rebase onto local main. Blink's generated files are made again, never merged. Returns the conflicting files,
-    with the rebase undone."""
-    p = run(["git", "rebase", "main"], cwd=tree)
-    outs = set()
-    if (tree / "network.blink").exists():
-        outs = {os.path.relpath(o, tree).replace("\\", "/") for o in blink_outputs(tree)}
+GIT_BUSY = ("index.lock", "another git process")  # another git (the app's status watcher, a job) has the worktree
+
+
+def git_run(args, tree):
+    """git, tried again for a few seconds while another git process holds the worktree's lock."""
+    for pause in (0, 1, 2, 3, 5):
+        time.sleep(pause)
+        p = run(["git", *args], cwd=tree)
+        if p.returncode == 0 or not any(x in p.stdout + p.stderr for x in GIT_BUSY):
+            break
+    return p
+
+
+def generated_files(tree):
+    """The files flow makes again instead of merging: Blink's output."""
+    tree = Path(tree)
+    if not (tree / "network.blink").exists():
+        return set()
+    return {os.path.relpath(o, tree).replace("\\", "/") for o in blink_outputs(tree)}
+
+
+def rebase_error(text):
+    """Why a rebase that hit no conflict didn't happen, in words."""
+    low = text.lower()
+    if "unstaged changes" in low or "uncommitted changes" in low or "would be overwritten" in low:
+        return "the worktree has uncommitted changes (edited while this waited?): commit or stash them, then again"
+    if any(x in low for x in GIT_BUSY):
+        return "another git process held this worktree's index.lock for over 10s: try again"
+    return text.strip()[-1500:] or "git rebase failed"
+
+
+def rebase_on_main(tree, autostash=False):
+    """Rebase onto local main. Blink's generated files are made again, never merged, and the sourcemap is made again
+    when files came or went. Returns (conflicting files, error, git's output); on a conflict or an error the rebase is
+    undone."""
+    tree = Path(tree)
+    before = head(tree)
+    p = git_run(["rebase", *(["--autostash"] if autostash else []), "main"], tree)
+    outs, said = generated_files(tree), p.stdout + p.stderr
     for _ in range(200):
         if p.returncode == 0:
-            return []
+            refresh_sourcemap(tree, before)
+            return [], None, said
         files = [l for l in git_out(["diff", "--name-only", "--diff-filter=U"], tree).splitlines() if l]
         if not files or set(files) - outs:
-            run(["git", "rebase", "--abort"], cwd=tree)
-            return files or [(p.stdout + p.stderr).strip()[-300:]]
+            if mid_rebase(tree):
+                run(["git", "rebase", "--abort"], cwd=tree)
+            return (files, None, said) if files else ([], rebase_error(p.stdout + p.stderr), said)
         regen_blink(tree)
-        run(["git", "add", "--", *files], cwd=tree)
-        p = run(["git", "-c", "core.editor=true", "rebase", "--continue"], cwd=tree)
+        git_run(["add", "--", *files], tree)
+        p = git_run(["-c", "core.editor=true", "rebase", "--continue"], tree)
+        said += p.stdout + p.stderr
     run(["git", "rebase", "--abort"], cwd=tree)
-    return ["the rebase doesn't end"]
+    return [], "the rebase doesn't end", said
+
+
+def served_by_a_slot(tree):
+    return any(same_path(info.get("worktree") or "", tree) for info in state().values() if isinstance(info, dict))
+
+
+def refresh_sourcemap(tree, before):
+    """After a rebase brought in new, moved or removed files: the sourcemap again, so luau-lsp knows them (a stale one
+    fails every check on modules the lane never touched)."""
+    tree = Path(tree)
+    if not before or not (tree / "sourcemap.json").exists() or not (tree / "default.project.json").exists():
+        return
+    if not git_out(["diff", "--name-only", "--diff-filter=ADR", before, "HEAD"], tree) or not shutil.which("rojo"):
+        return
+    if served_by_a_slot(tree):
+        return
+    r = run(["rojo", "sourcemap", "default.project.json", "-o", "sourcemap.json"], cwd=tree)
+    print("sourcemap: made again (the rebase brought in new or removed files)" if r.returncode == 0 else
+          f"WARNING: the rebase brought in new files and `rojo sourcemap` failed: {(r.stdout + r.stderr).strip()[-300:]}")
+
+
+def conflicts_with_main(tree):
+    """The files this branch and local main both change in ways git can't merge (generated ones aside), without
+    touching the worktree. None when git can't tell (older than 2.38)."""
+    p = run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", "main", "HEAD"], cwd=tree)
+    if p.returncode not in (0, 1) or not p.stdout.strip():
+        return None
+    files = [l for l in p.stdout.splitlines()[1:] if l.strip()]
+    return [f for f in dict.fromkeys(files) if f not in generated_files(tree)] if p.returncode == 1 else []
+
+
+WATCH_EVERY = float(os.environ.get("FLOW_WATCH_EVERY") or 15)  # seconds between looks at main while a landing waits
+
+
+def landing_hold():
+    """The coordinator's hold on landings ({at, except: [lanes]}), or None."""
+    return load_json(LAND_HOLD, None)
+
+
+def land_entry(e):
+    """A waiting landing, for people: its lane (or worktree) and what it does."""
+    return (f"{e['lane']} ({Path(e['tree']).name})" if e.get("lane") else Path(e["tree"]).name) + (
+        " landing now" if e.get("turn") else "")
 
 
 @contextlib.contextmanager
-def landing_turn(tree):
-    """One landing at a time, in order of arrival. A dead one's turn is over."""
+def landing_turn(tree, lane=None, watch=None):
+    """One landing at a time, in order of arrival (`flow landings next` puts one first). A dead one's turn is over.
+    While landings are held only the lanes the hold names go. watch(): called every WATCH_EVERY seconds of waiting; it
+    may leave the queue by dying."""
     pid = os.getpid()
     path = LAND / f"{time.time_ns():020d}-{pid}.json"
-    me = {"id": os.urandom(4).hex(), "tree": str(tree), "pid": pid, "started": proc_start(pid), "at": time.time()}
+    me = {"id": os.urandom(4).hex(), "tree": str(tree), "pid": pid, "started": proc_start(pid), "at": time.time(),
+          "lane": lane}
     write_json(path, me)
-    shown = None
+    shown, looked = None, time.time()
     try:
         while True:
             with lease_lock():
-                line = [e["id"] for e in waiting(LAND)]
-            pos = line.index(me["id"]) if me["id"] in line else 0
-            if pos == 0:
-                break
-            if pos != shown:
-                print(f"waiting to land: number {pos} in the queue")
-                shown = pos
+                line = waiting(LAND)
+                mine = next((e for e in line if e["id"] == me["id"]), me)
+                if mine.get("cancel"):
+                    die("taken out of the landing queue (`flow landings cancel`): nothing landed", 3)
+                hold = landing_hold()
+                go = [e for e in line if not hold or e.get("lane") in hold.get("except", [])]
+                if not any(e.get("turn") for e in line) and go and go[0]["id"] == me["id"]:
+                    write_json(path, {**mine, "turn": True})
+                    break
+            at = next((i for i, e in enumerate(line) if e["id"] == me["id"]), 0)
+            pos = sum(1 for i, e in enumerate(line) if e["id"] != me["id"] and (i < at or e.get("turn")))
+            text = (f"landings are on hold (`flow landings`): this one waits, number {pos + 1} in the queue"
+                    if hold and all(e["id"] != me["id"] for e in go) else f"waiting to land: number {pos} in the queue")
+            if text != shown:
+                print(text)
+                shown = text
+            if watch and time.time() - looked > WATCH_EVERY:
+                watch()
+                looked = time.time()
             time.sleep(1)
         yield
     finally:
         path.unlink(missing_ok=True)
+
+
+def cmd_landings(a):
+    """The landing queue: see it, hold it, put a lane first, take one out."""
+    with lease_lock():
+        line = waiting(LAND)
+        hold = landing_hold()
+        if a.action in ("next", "cancel"):
+            if not a.lane:
+                die(f"flow landings {a.action} <lane>")
+            hits = [e for e in line if e.get("lane") == a.lane or Path(e["tree"]).name == a.lane]
+            if not hits:
+                die(f"no landing of {a.lane} is waiting" + (f": {', '.join(land_entry(e) for e in line)}" if line
+                                                            else ": the queue is empty"), 2)
+            for e in hits:
+                p = next(LAND.glob(f"*-{e['pid']}.json"), None)
+                if p:
+                    write_json(p, {**e, **({"first": True} if a.action == "next" else {"cancel": True})})
+            print(f"{a.lane}: " + ("lands next" if a.action == "next" else "taken out of the queue"))
+            return
+        if a.action == "hold":
+            write_json(LAND_HOLD, {"at": time.time(), "except": a.lane_list or []})
+            print("landings are on hold" + (f", except {', '.join(a.lane_list)}" if a.lane_list else "")
+                  + ": the one landing now finishes; `flow landings resume` lets the rest go")
+            return
+        if a.action == "resume":
+            LAND_HOLD.unlink(missing_ok=True)
+            print("landings go on")
+            return
+    if hold:
+        print(f"on hold since {clock(hold['at'])}" + (f", except {', '.join(hold['except'])}" if hold.get("except") else ""))
+    for i, e in enumerate(sorted(line, key=lambda e: not e.get("turn"))):
+        print(f"  {i}. {land_entry(e)}, waiting {ago(e['at']).replace(' ago', '')}")
+    if not line:
+        print("no landing waits")
 
 
 def cmd_land(a):
@@ -4675,12 +4972,23 @@ def cmd_land(a):
     if same_path(tree, main) or is_stage(tree):
         die("run this in the worktree whose branch should land", 2)
     bound = bound_lane(tree)
+    if a.cancel:
+        with lease_lock():
+            mine = [e for e in waiting(LAND) if same_path(e["tree"], tree)]
+            for e in mine:
+                p = next(LAND.glob(f"*-{e['pid']}.json"), None)
+                if p:
+                    write_json(p, {**e, "cancel": True})
+        print("this worktree's landing leaves the queue" if mine else "no landing of this worktree waits")
+        return
     lane = run_spec(bound[0])["lanes"][bound[1]] if bound else {}
+    followup = False
     if bound:
         e = lane_entry(run_state(bound[0]), bound[1])
-        if e["state"] not in ("coding",):
+        if e["state"] not in ("coding", "landed"):
             die(f"{bound[1]} is {e['state']}" + (f" ({e.get('reason')}: {e.get('need')})" if e.get("reason") else "")
                 + ": nothing lands from it", 2)
+        followup = e["state"] == "landed"
         left = open_gates(*bound, "landAfter") + open_gates(*bound, "after")
         if left:
             die(f"{bound[1]} lands only after {', '.join(left)}: `flow gate --land --wait` first", 3)
@@ -4692,23 +5000,58 @@ def cmd_land(a):
     specs = a.spec or lane.get("specs") or []
     if bound and not specs and not lane.get("accept") and not lane.get("keepOpen"):
         print(f"WARNING: {bound[1]} has no specs and no accept: nothing proves its work")
-    with lane_doing(bound, "landing", "waiting to land"), landing_turn(tree):
+    if followup:
+        print(f"{bound[1]} reported done: this is a follow-up landing, the lane stays done")
+    # first what needs no Studio and no turn: a conflict or a failing check costs seconds here, not a wait in line
+    with lane_doing(bound, "landing", "checking before the queue"):
+        refresh_main(main)
+        if not count(tree, "main..HEAD"):
+            print("every commit of this branch is already on main")
+            return
+        conflicts, error, _ = rebase_on_main(tree)
+        if error:
+            die(f"couldn't rebase onto main: {error}", 2)
+        if conflicts:
+            if bound:
+                counted(*bound, "conflicts")
+            die(f"rebasing onto main conflicts in {', '.join(conflicts)}. Nothing changed. Run `git rebase main`, "
+                "fix them, `git rebase --continue`, then land again.", 2)
+        land_checks(a, tree, bound)
+        checked = head(tree)
+    seen_main = [head(main)]
+
+    def watch():
+        """While this waits: main moved, and the move conflicts with this branch? Then waiting is no use."""
+        now = head(main)
+        if now == seen_main[0]:
+            return
+        seen_main[0] = now
+        files = conflicts_with_main(tree)
+        if files:
+            die(f"main moved while this waited and now conflicts with this branch in {', '.join(files)}: out of the "
+                "landing queue. `git rebase main`, fix them, `git rebase --continue`, then land again.", 2)
+
+    with lane_doing(bound, "landing", "waiting to land"), landing_turn(tree, bound and bound[1], watch):
         for attempt in (1, 2, 3):
             online = refresh_main(main)
             base = head(main)
             if not count(tree, "main..HEAD"):
                 print("every commit of this branch is already on main")
                 break
-            conflicts = rebase_on_main(tree)
-            if conflicts:
-                if bound:
-                    counted(*bound, "conflicts")
-                die(f"rebasing onto main conflicts in {', '.join(conflicts)}. Nothing changed. Run `git rebase main`, "
-                    "fix them, `git rebase --continue`, then land again.", 2)
-            if not count(tree, "main..HEAD"):
-                print("every commit of this branch is already on main")
-                break
-            land_checks(a, tree, bound, specs)
+            if count(tree, "HEAD..main"):  # main moved since the checks: those were on other code
+                conflicts, error, _ = rebase_on_main(tree)
+                if error:
+                    die(f"couldn't rebase onto main: {error}", 2)
+                if conflicts:  # main moved under a waiting landing: not this lane's doing, so not counted
+                    die(f"main moved while this waited; rebasing onto it conflicts in {', '.join(conflicts)}. Nothing "
+                        "changed. Run `git rebase main`, fix them, `git rebase --continue`, then land again.", 2)
+                if not count(tree, "main..HEAD"):
+                    print("every commit of this branch is already on main")
+                    break
+            if head(tree) != checked:
+                land_checks(a, tree, bound)
+                checked = head(tree)
+            land_specs(a, tree, bound, specs)
             if head(main) != base or (online and head(main, "refs/remotes/origin/main") not in ("", base)
                                       and count(main, "main..origin/main")):
                 print("main moved while this was checked: once more")
@@ -4729,25 +5072,76 @@ def cmd_land(a):
                       "at or after this landing)")
             if bound:
                 with lane_edit(*bound) as e:
-                    e.setdefault("landed", []).append({"from": base, "to": to, "at": time.time(), "pushed": bool(pushed)})
-                journal(*bound, event="landed", **{"from": base, "to": to}, pushed=bool(pushed))
+                    e.setdefault("landed", []).append({"from": base, "to": to, "at": time.time(), "pushed": bool(pushed),
+                                                       **({"followup": True} if followup else {})})
+                journal(*bound, event="landed", **{"from": base, "to": to}, pushed=bool(pushed),
+                        **({"followup": True} if followup else {}))
             break
         else:
             die("main kept moving: try again", 3)
         if bound:
             for what in LIMITS:
                 counted(*bound, what, add=False)
-    if bound and not lane.get("keepOpen") and not a.keep_open:
-        set_state(*bound, "landed", "landed")
+    if bound and not followup and not lane.get("keepOpen"):
+        print(f"{bound[1]} stays open for more landings: `flow lane report ok --summary \"...\"` when it is done "
+              "(that opens the gates of the lanes after it)")
     h = load_json(HEALTH, None)
-    if not h or h["sha"] != head(main):
-        keepers = bound and any(c.get("health") or c.get("keepOpen") for c in run_spec(bound[0])["lanes"].values())
-        print("main's health isn't measured yet at this commit" + (": the keeper's `flow health --watch` does it" if keepers
-              else ": run `flow health` (DevTest all on main) in the background"))
+    if not bound and (not h or h["sha"] != head(main)):
+        print("main's health isn't measured yet at this commit: run `flow health` (DevTest all on main) in the "
+              "background")
 
 
-def land_checks(a, tree, bound, specs):
-    """The project's checks and the lane's own specs on the rebased code. Dies when something fails."""
+def trusted_pass(tree, specs):
+    """A passing `flow test` of these specs (or all) on exactly this tree, from the last few hours: (its file, when)."""
+    want = git_out(["rev-parse", "HEAD^{tree}"], tree)
+    if not want or changed_files_of(tree):
+        return None
+    folder = HERE / "results"
+    for path in sorted(folder.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True) if folder.exists() else []:
+        if time.time() - path.stat().st_mtime > TRUST_HOURS * 3600:
+            break
+        r = load_json(path, {})
+        if r.get("tree") != want or not r.get("ok"):
+            continue
+        targets = set(r.get("targets") or [])
+        if "all" in targets or set(specs) <= targets:
+            return path, r.get("at") or path.stat().st_mtime
+    return None
+
+
+TRUST_HOURS = 6  # a passing run of a lane's specs on the very same tree is trusted this long at its landing
+
+
+def land_specs(a, tree, bound, specs):
+    """The lane's specs on the code that lands, unless they passed on exactly this tree already. Studio going away
+    in the middle is tried once more on another slot."""
+    if not specs or a.no_studio:
+        return
+    known = trusted_pass(tree, specs)
+    if known:
+        print(f"specs: {', '.join(specs)} passed on exactly this code {ago(known[1])} ({known[0].name}): not run again")
+        return
+    print(f"specs: {', '.join(specs)}")
+    for attempt in (1, 2):
+        job = argparse.Namespace(targets=list(specs), repeat=1, keep_play=False, timeout=None, slot=a.slot,
+                                 no_wait=False, json=False)
+        try:
+            got = run_tests(job, "flow land " + " ".join(specs), src=tree, first=True)
+        except SystemExit as e:
+            if e.code != 4 or attempt == 2 or a.slot:
+                raise
+            print("Studio went away during the specs: once more, on another slot")
+            continue
+        show_tests(job, got)
+        if not got["ok"]:
+            if bound:
+                counted(*bound, "landFails")
+            die("not landed: its specs fail on the rebased code", 1)
+        return
+
+
+def land_checks(a, tree, bound):
+    """The project's checks on the rebased code. Dies when something fails."""
     def failed(what):
         if bound:
             counted(*bound, "landFails")
@@ -4766,22 +5160,18 @@ def land_checks(a, tree, bound, specs):
             p = subprocess.run(cmd, cwd=tree, shell=True, capture_output=True, text=True, encoding="utf-8",
                                errors="replace", creationflags=NO_WINDOW)
         if p.returncode != 0:
-            print((p.stdout + p.stderr).strip()[-4000:])
-            failed(f"`{cmd}` failed")
+            text = (p.stdout + p.stderr).strip()
+            print(text[-4000:])
+            lines = [l.strip() for l in text.splitlines() if l.strip()]
+            first = next((l for l in lines if re.search(r"error|✗|fail|unknown", l, re.I)), lines[-1] if lines else "")
+            LAST["note"] = f"check `{cmd}` failed: {first[:160]}"  # `flow why` says what, not only "exit 1"
+            failed(f"`{cmd}` failed: {first[:300]}")
     left = dirty_files(tree)
-    outs = {os.path.relpath(o, tree).replace("\\", "/") for o in blink_outputs(tree)} if (tree / "network.blink").exists() else set()
+    outs = generated_files(tree)
     if left and not set(left) - outs:  # the schema and main's merged cleanly, the generated files must match it
         run(["git", "commit", "-q", "-m", "regenerate networking", "--", *left], cwd=tree, check=True)
     elif left:
         failed(f"the checks changed {', '.join(left[:5])}")
-    if specs and not a.no_studio:
-        print(f"specs: {', '.join(specs)}")
-        job = argparse.Namespace(targets=list(specs), repeat=1, keep_play=False, timeout=None, slot=a.slot,
-                                 no_wait=False, json=False)
-        got = run_tests(job, "flow land " + " ".join(specs), src=tree, first=True)
-        show_tests(job, got)
-        if not got["ok"]:
-            failed("its specs fail on the rebased code")
 
 
 def push_main(main, base):
@@ -5294,7 +5684,8 @@ def project_commands():
 # commands that run or look at Rojo servers (Windows only for now) and need the repo's slot state
 SERVER_CMDS = {"up", "down", "restart", "update", "status", "doctor", "where", "wait", "push", "stamp", "release",
                "ports", "slot", "register", "prune", "verify", "open", "log", "port", "luau", "test", "studio", "shot",
-               "clip", "console", "allow", "run", "lane", "gate", "land", "board", "why", "report", "health", "resume"}
+               "clip", "console", "allow", "run", "lane", "gate", "land", "landings", "board", "why", "report", "health",
+               "resume"}
 # commands after which this machine's old slots are saved in flow.json (never from an agent)
 ADOPT_CMDS = {"up", "slot", "status", "ports", "register", "restart", "update", "down", "open"}
 
@@ -5480,11 +5871,20 @@ def main():
     s.add_argument("--slot", help="run the specs in this slot")
     s.add_argument("--no-studio", action="store_true",
                    help="skip the specs (the user said so): main owes them, on `flow board`, until they pass")
-    s.add_argument("--keep-open", action="store_true", help="the lane goes on afterwards")
+    s.add_argument("--keep-open", action="store_true", help=argparse.SUPPRESS)  # lanes stay open until report ok
+    s.add_argument("--cancel", action="store_true", help="take this worktree's waiting landing out of the queue")
     s.set_defaults(fn=cmd_land)
+    s = sub.add_parser("landings", help="the landing queue: show, hold [--except lane...], resume, next <lane>, "
+                       "cancel <lane>")
+    s.add_argument("action", nargs="?", default="show", choices=["show", "hold", "resume", "next", "cancel"])
+    s.add_argument("lane", nargs="?", help="next, cancel: the lane (or worktree folder)")
+    s.add_argument("--except", dest="lane_list", nargs="*", help="hold: these lanes still land")
+    s.set_defaults(fn=cmd_landings)
     s = sub.add_parser("board", help="a run at a glance: lanes, slots, queues, main's health")
     s.add_argument("--run")
     s.add_argument("--wait-event", action="store_true", help="return when something needs judgment (for coordinators)")
+    s.add_argument("--lanes", action="store_true", help="with --wait-event: only lane events and slots sick for "
+                   f"{SLOT_EVENT_AFTER}+ min, not every slot flap")
     s.add_argument("--timeout", type=float, default=30, help="minutes --wait-event waits at most (default 30)")
     s.add_argument("--json", action="store_true", help="machine-readable")
     s.set_defaults(fn=cmd_board)

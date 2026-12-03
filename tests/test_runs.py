@@ -79,7 +79,7 @@ def test_no_way_in_is_told_once_and_the_way_back_too(world):
     world.studios({})
     for n in ("a", "b"):
         rc, _, err = world.flow(world.session(n), "luau", "-e", "return 5", FLOW_NOTICE_AFTER="1")
-        assert rc == 4 and "no open Studio" in err
+        assert rc == 4 and "no Studio" in err, err
     assert len(world.drove("notices")) == 1 and "s1" in world.drove("notices")[0]
     world.studios(data)
     rc, _, err = world.flow(world.session("c"), "luau", "-e", "return 5", DRIVE_BACKOFF="0.1", FLOW_GIVE_UP_AFTER="90")
@@ -166,7 +166,10 @@ def test_gates_open_when_the_lane_before_landed(world):
     world.until(lambda: {l["lane"]: l["state"] for l in board(world)["lanes"]}["two"] == "gated")
     commit(one, "one.luau")
     rc, out, err = world.flow(one, "land")
-    assert rc == 0 and "landed" in out, out + err
+    assert rc == 0 and "landed" in out and "stays open" in out, out + err
+    assert world.flow(two, "gate")[0] == 3  # a landing isn't the end of a lane: its report is
+    rc, out, err = world.flow(one, "lane", "report", "ok", "--summary", "done")
+    assert rc == 0 and "landed: " in out, out + err
     out, err = p.communicate(timeout=240)
     assert p.returncode == 0 and "open" in out, err
     b = {l["lane"]: l for l in board(world)["lanes"]}
@@ -198,8 +201,11 @@ def test_red_tests_past_the_cap_block_the_lane(world):
     start_run(world, spec)
     tree = lane(world, "one")
     assert world.flow(tree, "test", "Good.one")[0] == 0  # not its own spec
-    for _ in range(2):
+    for _ in range(2):  # the same commit on two slots, or twice: one red counted
         assert world.flow(tree, "test", "Bad")[0] == 1
+    assert entry(world, "one")["counts"]["redTests"] == 1
+    commit(tree, "fix.luau")
+    assert world.flow(tree, "test", "Bad")[0] == 1
     e = entry(world, "one")
     assert (e["state"], e["reason"]) == ("blocked", "red_test_cap")
     assert "2 times in a row" in world.flow(world.main, "board")[1]
@@ -245,7 +251,84 @@ def test_two_landings_go_one_after_the_other(world):
         assert p.returncode == 0 and "and pushed" in out, out + err
     assert out_of("git", "rev-parse", "main", cwd=bare) == out_of("git", "rev-parse", "main", cwd=world.main)
     assert {(world.main / f"{n}.luau").exists() for n in "xy"} == {True}
-    assert entry(world, "one")["state"] == "landed" and entry(world, "keeper")["state"] == "coding"
+    assert entry(world, "one")["state"] == "coding" and len(entry(world, "one")["landed"]) == 1
+
+
+def test_a_lane_lands_in_steps_and_ends_with_its_report(world):
+    start_run(world)
+    one = lane(world, "one")
+    for step in "ab":
+        commit(one, f"step-{step}.luau")
+        rc, out, err = world.flow(one, "land")
+        assert rc == 0 and "landed" in out, out + err
+    assert entry(world, "one")["state"] == "coding" and len(entry(world, "one")["landed"]) == 2
+    commit(one, "step-c.luau")
+    rc, out, _ = world.flow(one, "lane", "report", "ok", "--summary", "a and b")
+    assert rc == 0 and "1 commit(s) of one's branch aren't on main" in out
+    assert entry(world, "one")["state"] == "landed"
+    rc, out, err = world.flow(one, "land")  # a follow-up after the report
+    assert rc == 0 and "follow-up" in out, out + err
+    assert (world.main / "step-c.luau").exists() and entry(world, "one")["state"] == "landed"
+    assert "(follow-up)" in world.flow(one, "why")[1]
+
+
+def test_a_failing_check_fails_before_the_landing_queue(world):
+    settings(world, land={"checks": ["findstr yes b.luau"]})
+    assert world.flow(world.main, "landings", "hold")[0] == 0  # nothing would get a turn
+    tree = world.session("a")
+    commit(tree, "b.luau", "no\n")
+    rc, out, err = world.flow(tree, "land", timeout=60)
+    assert rc == 1 and "findstr" in err and "waiting to land" not in out, out + err
+
+
+def test_the_coordinator_holds_orders_and_empties_the_landing_queue(world):
+    start_run(world)
+    one, two = lane(world, "one"), lane(world, "keeper")
+    assert world.flow(world.main, "landings", "hold")[0] == 0
+    commit(one, "x.luau")
+    commit(two, "y.luau")
+    p1 = world.start(one, "land")
+    world.until(lambda: "one" in world.flow(world.main, "landings")[1])
+    p2 = world.start(two, "land")
+    world.until(lambda: "keeper" in world.flow(world.main, "landings")[1])
+    assert "on hold" in world.flow(world.main, "landings")[1]
+    assert world.flow(world.main, "landings", "cancel", "one")[0] == 0
+    out, err = p1.communicate(timeout=60)
+    assert p1.returncode == 3 and "taken out of the landing queue" in err, out + err
+    assert world.flow(world.main, "landings", "hold", "--except", "keeper")[0] == 0
+    out, err = p2.communicate(timeout=120)
+    assert p2.returncode == 0 and "landed" in out, out + err
+    assert not (world.main / "x.luau").exists() and (world.main / "y.luau").exists()
+    assert world.flow(world.main, "landings", "resume")[0] == 0
+    assert world.flow(one, "land")[0] == 0 and (world.main / "x.luau").exists()
+
+
+def test_a_waiting_landing_leaves_when_main_moves_into_a_conflict(world):
+    start_run(world)
+    tree = lane(world, "one")
+    assert world.flow(world.main, "landings", "hold")[0] == 0
+    commit(tree, "a.luau", "return 10\n")
+    p = world.start(tree, "land")
+    world.until(lambda: "one" in world.flow(world.main, "landings")[1])
+    commit(world.main, "a.luau", "return 20\n")
+    out, err = p.communicate(timeout=60)
+    assert p.returncode == 2 and "main moved while this waited" in err and "a.luau" in err, out + err
+    assert entry(world, "one").get("counts", {}).get("conflicts", 0) == 0  # main moved: not the lane's doing
+
+
+def test_specs_that_passed_on_the_same_code_arent_run_again_at_landing(world):
+    start_run(world)
+    tree = lane(world, "one")
+    commit(tree, "x.luau")
+    assert world.flow(tree, "test", "Good")[0] == 0
+    rc, out, err = world.flow(tree, "land")
+    assert rc == 0 and "passed on exactly this code" in out and "landed" in out, out + err
+    tree = lane(world, "keeper")
+    commit(tree, "y.luau")
+    assert world.flow(tree, "test", "Good")[0] == 0
+    commit(world.main, "z.luau")  # main moved: the landing's code is new, so the specs run
+    rc, out, err = world.flow(tree, "land", "--spec", "Good")
+    assert rc == 0 and "passed on exactly this code" not in out and "PASS" in out, out + err
 
 
 def test_a_conflict_changes_nothing_and_counts(world):
@@ -322,7 +405,7 @@ def test_a_killed_landing_frees_its_turn_and_lands_again(world):
     assert {l["lane"]: l["state"] for l in board(world)["lanes"]}["one"] == "coding"
     rc, out, err = world.flow(tree, "land")
     assert rc == 0, out + err
-    assert entry(world, "one")["state"] == "landed"
+    assert entry(world, "one")["state"] == "coding" and len(entry(world, "one")["landed"]) == 1
 
 
 def test_a_landing_test_goes_before_waiting_ones(world):
@@ -434,7 +517,7 @@ def test_the_report_has_every_lane(world):
     world.flow(tree, "test", "Good")
     assert world.flow(tree, "lane", "report", "ok", "--summary", "works")[0] == 0
     out = world.flow(world.main, "report", "r1")[1]
-    assert "## one: coding" in out and "1 test runs (0 red)" in out and "Report: ok: works" in out and "## review: planned" in out
+    assert "## one: landed" in out and "1 test runs (0 red)" in out and "Report: ok: works" in out and "## review: planned" in out
 
 
 # ------------------------------------------------------------- captures

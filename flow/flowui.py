@@ -203,9 +203,20 @@ def fmt(line):
 
 
 def say(*args, **kwargs):
-    if kwargs or len(args) != 1 or not isinstance(args[0], str):
-        return builtins.print(*args, **kwargs)
-    return builtins.print("\n".join(fmt(l) for l in args[0].split("\n")))
+    try:
+        if kwargs or len(args) != 1 or not isinstance(args[0], str):
+            return builtins.print(*args, **kwargs)
+        return builtins.print("\n".join(fmt(l) for l in args[0].split("\n")))
+    except (OSError, ValueError):  # whoever read the output is gone (a closed pipe): the work goes on, unseen
+        gone(kwargs.get("file") or sys.stdout)
+
+
+def gone(stream):
+    """Send what would go to a closed stream nowhere, so a long wait or a landing isn't killed by its reader."""
+    sink = open(os.devnull, "w", encoding="utf-8")
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is stream:
+            setattr(sys, name, sink)
 
 
 # ---------------------------------------------------------------- spinner
@@ -243,8 +254,11 @@ class _Busy:
             ev.set()
             th.join()
             if self.drawn:
-                sys.stderr.write("\r\x1b[2K\x1b[?25h" if self.color else "\r\x1b[2K")
-                sys.stderr.flush()
+                try:
+                    sys.stderr.write("\r\x1b[2K\x1b[?25h" if self.color else "\r\x1b[2K")
+                    sys.stderr.flush()
+                except (OSError, ValueError):
+                    gone(sys.stderr)
                 self.drawn = False
 
     def loop(self, ev):
@@ -254,8 +268,12 @@ class _Busy:
                 continue
             with self.lock:
                 es = list(self.entries)
-            sys.stderr.write(("\x1b[?25l" if self.color else "") + "\r\x1b[2K" + self.compose(es, time.time() - start, i))
-            sys.stderr.flush()
+            try:
+                sys.stderr.write(("\x1b[?25l" if self.color else "") + "\r\x1b[2K" + self.compose(es, time.time() - start, i))
+                sys.stderr.flush()
+            except (OSError, ValueError):
+                gone(sys.stderr)
+                return
             self.drawn = True
             i += 1
 

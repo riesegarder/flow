@@ -99,7 +99,8 @@ class World:
         home = self.root / "home"
         home.mkdir(exist_ok=True)
         env.update(FAKE_DIR=str(self.fake), DRIVE_DIR=str(self.drive), FLOW_STUDIO_MCP=self.exes, FLOW_NO_SPINNER="1",
-                   FLOW_NO_UPDATE_CHECK="1", FLOW_BUSY_WAIT="1", FLOW_GIVE_UP_AFTER="3", CLAUDECODE="1", USERPROFILE=str(home), HOME=str(home),
+                   FLOW_NO_UPDATE_CHECK="1", FLOW_BUSY_WAIT="1", FLOW_GIVE_UP_AFTER="3", FLOW_SLOW_PAUSES="0.2",
+                   FLOW_WATCH_EVERY="1", CLAUDECODE="1", USERPROFILE=str(home), HOME=str(home),
                    LOCALAPPDATA=str(home), GIT_CONFIG_GLOBAL=os.devnull, PYTHONIOENCODING="utf-8",
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
         env.update(more)
