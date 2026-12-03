@@ -4853,7 +4853,7 @@ def board(name):
             "grant": {k: grant()[k] for k in ("max", "until", "said")} if grant() else None}
 
 
-LOW_MEMORY_GB = 2  # under this much free RAM Studios answer slowly and slots look sick
+LOW_MEMORY_GB = float(os.environ.get("FLOW_LOW_MEMORY_GB") or 2)  # under this much free RAM Studios answer slowly, slots look sick
 
 
 def host_memory():
@@ -5278,6 +5278,12 @@ def proof_problems(name, lane, e, a):
     items = accept_items(c)
     lune = {it["case"] for it in items if it.get("case") and is_lune_case(it["case"])}
     lune_got = lune_results(tree, {case_spec(x) for x in lune}) if lune else {}
+    if lune_got:  # kept on the lane like DevTest's, for the card and the run report
+        sha = head(tree)
+        with lane_edit(name, lane) as x:
+            cases = x.setdefault("cases", {})
+            for k, ok in lune_got.items():
+                cases[k] = (cases.get(k, []) + [{"passes": int(ok), "runs": 1, "at": time.time(), "head": sha}])[-CASE_KEPT:]
     for it in items:
         if it.get("human"):
             continue
