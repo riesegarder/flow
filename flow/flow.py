@@ -1401,6 +1401,39 @@ def setup(tree):
     return True, "setup: " + ", ".join(notes)
 
 
+def project_setup(tree):
+    """The project's own setup commands for a new worktree: flow.json "setup", else `lune run setup` where the project
+    has one (it also fetches what its checks need, like Roblox type definitions), else None (flow's own setup)."""
+    cmds = project().get("setup")
+    if cmds is None and (Path(tree) / ".lune" / "setup.luau").exists() and shutil.which("lune"):
+        cmds = ["lune run setup"]
+    return cmds or None
+
+
+def needs_setup(tree):
+    """A worktree that was never set up: no sourcemap, or (with the project's own setup) no .luau definitions folder."""
+    tree = Path(tree)
+    if not (tree / "default.project.json").exists():
+        return False
+    return not (tree / "sourcemap.json").exists() or bool(project_setup(tree) and not (tree / ".luau").is_dir()
+                                                          and (main_checkout() / ".luau").is_dir())
+
+
+def worktree_setup(tree):
+    """Set up a new worktree the way the project does it (project_setup), else flow's own setup."""
+    cmds = project_setup(tree)
+    if not cmds:
+        return setup(tree) if shutil.which("rojo") else (False, "rojo isn't installed")
+    for cmd in cmds:
+        with busy(cmd):
+            p = subprocess.run(cmd, cwd=tree, shell=True, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", creationflags=NO_WINDOW,
+                               env={**os.environ, "FLOW_NO_SPINNER": "1", "NO_COLOR": "1"})
+        if p.returncode != 0:
+            return False, f"`{cmd}` failed: {(p.stdout + p.stderr).strip()[-400:]}"
+    return True, "setup: " + ", ".join(f"`{c}`" for c in cmds)
+
+
 def slot_place_ids():
     return [s["placeId"] for s in config()["slots"].values()]
 
@@ -4489,9 +4522,8 @@ def cmd_lane(a):
                 if ids not in e["sessions"]:
                     e["sessions"].append(ids)
         journal(name, lane, event="session", tree=str(tree), branch=branch, session=session_ids())
-        if (not (tree / "sourcemap.json").exists() and (tree / "default.project.json").exists() and shutil.which("rojo")
-                and not served_by_a_slot(tree)):
-            ok, msg = setup(tree)  # a new worktree has no sourcemap: every check would fail on that, not on the code
+        if needs_setup(tree) and not served_by_a_slot(tree):
+            ok, msg = worktree_setup(tree)  # a new worktree: every check would fail on that, not on the code
             print(msg if ok else f"WARNING: setup failed: {msg}")
         lane_card(name, lane)
         return
@@ -5089,7 +5121,7 @@ def lune_results(tree, stems):
     out, stem = {}, None
     for raw in (p.stdout + p.stderr).splitlines():
         line = re.sub(r"\x1b\[[0-9;]*m", "", raw).rstrip()
-        m = re.match(r"^\s*([✓✗])\s+(.*?)(?:\s+\d+(?:\.\d+)?s)?$", line)
+        m = re.match(r"^\s*([✓✗])\s{2,}(.*?)(?:\s+\d+(?:\.\d+)?s)?$", line)  # a case is indented; the summary isn't
         if m and stem:
             out[f"lune:{stem}.{m.group(2).strip()}"] = m.group(1) == "✓"
         elif line.strip().endswith(".spec.luau"):
@@ -5136,10 +5168,13 @@ def new_cases(tree, e=None):
     """The cases this branch added (not on its merge base): {"devtest": [Spec.case], "lune": [lune:stem.case]},
     and the spec files they are in."""
     base = git_out(["merge-base", "HEAD", "main"], tree)
+    changed = set(git_out(["diff", "--name-only", base, "HEAD"], tree).splitlines())
     now, then = repo_specs_at(tree, "HEAD"), repo_specs_at(tree, base)
     out, paths = {"devtest": [], "lune": []}, set()
     for kind, pattern in (("devtest", DEVTEST_CASE), ("lune", LUNE_CASE)):
         for stem, path in now[kind].items():
+            if path not in changed:
+                continue
             text = git_out(["show", f"HEAD:{path}"], tree)
             old = git_out(["show", f"{base}:{then[kind][stem]}"], tree) if stem in then[kind] else ""
             if text == old:
@@ -5791,9 +5826,8 @@ def land_checks(a, tree, bound):
         die(f"not landed: {what}", 1)
 
     checks = project()["land"]["checks"] + (run_spec(bound[0]).get("checks", []) if bound else [])
-    if (checks and not (tree / "sourcemap.json").exists() and (tree / "default.project.json").exists()
-            and shutil.which("rojo")):
-        ok, msg = setup(tree)  # a new worktree: the checks would fail on the missing sourcemap, not on the code
+    if checks and needs_setup(tree) and not served_by_a_slot(tree):
+        ok, msg = worktree_setup(tree)  # a new worktree: the checks would fail on that, not on the code
         print(msg if ok else f"setup failed: {msg}")
     if not checks:
         print("WARNING: no land checks: flow.json \"land\": {\"checks\": [...]} names the project's own (lint, types)")
