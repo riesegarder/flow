@@ -25,6 +25,7 @@
 """
 import argparse
 import contextlib
+import csv
 import hashlib
 import json
 import os
@@ -4158,6 +4159,15 @@ def lane_doing(bound, what, text):
                     e.pop("doing")
 
 
+def doing_now(bound, text):
+    """What the lane's running command does now, for the board (the turn came, the specs run)."""
+    if not bound:
+        return
+    with lane_edit(*bound) as e:
+        if (e.get("doing") or {}).get("pid") == os.getpid():
+            e["doing"]["what"] = text
+
+
 def bound_lane(tree=None):
     """(run, lane) this worktree works on, or None."""
     tree = tree or toplevel()
@@ -4865,6 +4875,22 @@ def host_memory():
     return round(s.ullAvailPhys / 2 ** 30, 1), round(s.ullTotalPhys / 2 ** 30, 1)
 
 
+def claude_memory():
+    """(processes, GB) of Claude Code sessions on this machine: idle ones keep their memory until archived."""
+    if not WINDOWS:
+        return None
+    p = run(["tasklist", "/FI", "IMAGENAME eq claude.exe", "/FO", "CSV", "/NH"])
+    sizes = [int(re.sub(r"\D", "", row[-1]) or 0) for row in csv.reader(p.stdout.splitlines()) if len(row) >= 5]
+    return (len(sizes), round(sum(sizes) / 2 ** 20, 1)) if sizes else None
+
+
+def memory_note():
+    """What else holds the RAM, when it's low: the Claude Code sessions."""
+    c = claude_memory()
+    return (f"; {c[0]} Claude Code processes hold {c[1]:g} GB (archive finished sessions to free it)"
+            if c and c[1] >= 1 else "")
+
+
 def low_memory(cfg, targets, anyway=False):
     """Opening one more Studio (1.3 to 2.4 GB each) on a full machine makes every slot slow: refused under
     LOW_MEMORY_GB free, unless --low-memory. Slots whose Studio is already connected open nothing."""
@@ -4872,8 +4898,8 @@ def low_memory(cfg, targets, anyway=False):
     more = [x for x in targets if not slot_report(cfg, x)[3]]
     if not m or m[0] >= LOW_MEMORY_GB or not more:
         return
-    text = (f"only {m[0]:g} GB of {m[1]:g} GB RAM free: another Studio ({', '.join(more)}) would make every slot answer "
-            "slowly and look sick. Close a Studio or idle sessions first")
+    text = (f"only {m[0]:g} GB of {m[1]:g} GB RAM free{memory_note()}: another Studio ({', '.join(more)}) would make "
+            "every slot answer slowly and look sick. Close a Studio or idle sessions first")
     if not anyway:
         die(text + ", or add --low-memory to open it anyway", 3)
     print(f"WARNING: {text}")
@@ -4913,7 +4939,7 @@ def show_board(b):
               + ": `flow landings resume`")
     if b.get("host"):
         free, total = b["host"]
-        print(f"  host: {free:g} GB of {total:g} GB RAM free" + (" (LOW: Studios answer slowly, slots look sick)"
+        print(f"  host: {free:g} GB of {total:g} GB RAM free" + (f" (LOW: Studios answer slowly, slots look sick{memory_note()})"
                                                                  if free < LOW_MEMORY_GB else ""))
     h = b["health"]
     if h:
@@ -5710,6 +5736,7 @@ def cmd_land(a):
                 "landing queue. `git rebase main`, fix them, `git rebase --continue`, then land again.", 2)
 
     with lane_doing(bound, "landing", "waiting to land"), landing_turn(tree, bound and bound[1], watch):
+        doing_now(bound, "its turn: checks and specs")
         for attempt in (1, 2, 3):
             online = refresh_main(main)
             base = head(main)
