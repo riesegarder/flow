@@ -29,8 +29,9 @@ jobs:
         shell: bash
         run: |
           # failures become annotations: the API shows those without a sign-in, the log needs one
-          python -m pytest -q -n 4 -rf --tb=short tests 2>&1 | tee pytest.log
-          status=${PIPESTATUS[0]}
+          status=0
+          python -m pytest -q -n 4 -rf --tb=short tests > pytest.log 2>&1 || status=$?  # bash runs with -e
+          cat pytest.log
           if [ "$status" != 0 ]; then
             python .github/annotate.py pytest.log
             exit "$status"
