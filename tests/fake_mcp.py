@@ -144,6 +144,7 @@ def luau(studio, code, dm):
         jobs[name.group()] = {"done": time.time() + (float(sleep.group(1)) if sleep else 0),
                               "ok": "error(" not in body, "value": body.strip(), "dm": dm}
         studio["runs"] = studio.get("runs", 0) + 1
+        studio.setdefault("ran", []).append(body.strip()[:2000])
         return "flowjob started"
     if "<<flowjob" in code:
         job = jobs.get(name.group())

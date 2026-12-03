@@ -449,3 +449,98 @@ def test_shot_and_clip_are_files(world):
     rc, _, err = world.flow(tree, "clip", "bad", "--with", "Bad.fails")
     assert rc == 1 and "failed while it was recorded" in err
     assert {s["mode"] for s in world.studios().values()} == {"Edit"}
+
+
+# ------------------------------------------------------------- 2026-12-03 gaps
+
+def test_a_grant_covers_every_slot_the_user_named(world):
+    slots = {**json.loads((world.main / "flow.json").read_text())["slots"], "s3": {"placeId": 1003, "label": "s3"}}
+    settings(world, slots=slots)
+    tree = world.session("a")
+    rc, out, err = world.flow(tree, "allow", "up", "--slots", "s1", "s2", "s3", "--said", "all three")
+    assert rc == 0 and "3 of s1, s2, s3" in out, out + err
+    rc, out, _ = world.flow(tree, "allow")
+    assert rc == 0 and "may bring up 3 slot(s)" in out and "all three" in out
+    rc, out, err = world.flow(tree, "allow", "up")  # no words: says what holds now, and what's missing
+    assert rc == 1 and "may bring up 3" in out and "--said is needed" in err
+
+
+def test_a_refused_grant_says_how_to_raise_it(world):
+    world.close("s2")
+    tree = world.session("a")
+    assert world.flow(tree, "allow", "up", "--max", "1", "--said", "one")[0] == 0
+    world.write_state("grant.json", {**world.state("grant.json"), "used": ["s1"]})
+    rc, _, err = world.flow(tree, "up", "s2", "--quiet", "--no-open")
+    assert rc == 3 and "allowed 1" in err and "flow allow up --max 2" in err, err
+
+
+def test_a_server_without_studio_says_so_and_how_to_fix_it():
+    import flow
+    assert flow.alone_note("z2", {"alone": time.time() - 60}, 0) == ""  # Studio may still be loading
+    note = flow.alone_note("z2", {"alone": time.time() - 600}, 0)
+    assert "no Studio for 10 min" in note and "`flow open z2`" in note
+    assert flow.alone_note("z2", {"alone": time.time() - 600}, 1) == ""
+    assert flow.alone_note("z2", {"alone": time.time() - 600}, 0, running=False) == ""
+
+
+def test_a_landing_without_specs_owes_them_until_they_pass(world):
+    tree = world.session("a")
+    commit(tree, "mine.luau")
+    rc, out, err = world.flow(tree, "land", "--no-studio", "--spec", "Good")
+    assert rc == 0 and "specs owed: Good" in out, out + err
+    owed = world.state("specs-owed.json")
+    assert [e["specs"] for e in owed] == [["Good"]] and owed[0]["branch"] == "a"
+    assert "owes `flow test Good`" in world.flow(tree, "status")[1]
+    assert world.flow(tree, "test", "Good.one")[0] == 0  # one case doesn't pay a spec
+    assert world.state("specs-owed.json") != []
+    assert world.flow(tree, "test", "Good")[0] == 0
+    assert world.state("specs-owed.json") == []
+
+
+def test_a_landing_naming_no_specs_owes_all(world):
+    tree = world.session("a")
+    commit(tree, "mine.luau")
+    assert world.flow(tree, "land", "--no-studio")[0] == 0
+    assert world.state("specs-owed.json")[0]["specs"] == ["all"]
+    assert world.flow(tree, "test", "Good")[0] == 0
+    assert world.state("specs-owed.json")[0]["specs"] == ["all"]
+
+
+def test_a_case_that_passes_on_retry_is_flaky_not_failed(world):
+    tree = world.session("a")
+    assert world.flow(tree, "test", "Flaky")[0] == 0  # passes the first time
+    rc, out, err = world.flow(tree, "test", "Flaky")  # fails, then passes when run once more
+    assert rc == 0 and "FLAKY (failed, then passed on retry): Flaky.sometimes" in out and "1 flaky" in out, out + err
+    assert world.flow(tree, "test", "Flaky", "--no-retry")[0] == 1
+
+
+def test_a_real_failure_fails_again_on_retry(world):
+    rc, out, _ = world.flow(world.session("a"), "test", "Bad")
+    assert rc == 1 and "FAIL Bad.fails" in out and "running it once more" in out and "flaky" not in out
+
+
+def test_the_board_shows_a_lanes_last_note(world):
+    start_run(world)
+    tree = lane(world, "one")
+    assert world.flow(tree, "lane", "note", "clips 2 of 5 done")[0] == 0
+    b = board(world)
+    assert next(l for l in b["lanes"] if l["lane"] == "one")["note"]["text"] == "clips 2 of 5 done"
+    assert "note 0 min ago: clips 2 of 5 done" in world.flow(world.main, "board")[1]
+
+
+def test_a_shot_can_aim_the_camera(world):
+    tree = world.session("a")
+    rc, out, err = world.flow(tree, "shot", "feet", "--pitch", "-45", "--json")
+    assert rc == 0, out + err
+    aimed = [code for s in world.studios().values() for code in s.get("ran", []) if "Scriptable" in code]
+    assert aimed and "local yaw, pitch = nil, -45.0" in aimed[0]
+
+
+def test_a_clip_holds_its_slot_only_so_long(world):
+    settings(world, clip={"maxMinutes": 0.05})
+    tree = world.session("a")
+    rc, _, err = world.flow(tree, "clip", "long", "--seconds", "60")
+    assert rc == 2 and "clip.maxMinutes" in err
+    rc, _, err = world.flow(tree, "clip", "slow", "--with", "Slow.long")
+    assert rc != 0 and "ran past the clip's 0.05 min" in err, err
+    assert world.state("leases.json") == {} or all(not v.get("job") for v in world.state("leases.json").values())

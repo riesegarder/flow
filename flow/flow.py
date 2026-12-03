@@ -45,7 +45,7 @@ from flowui import busy
 
 print = flowui.say  # colored output, plain when piped
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: no subprocess ever pops up a console window
 
@@ -97,6 +97,7 @@ NOTICE = HERE / "notice.json"  # the user was told that nothing reaches Studio: 
 RUNS = HERE / "runs"  # one folder per run: run.json, state.json and a journal per lane
 LAND = HERE / "land"  # landings waiting their turn, like the queue
 HEALTH = HERE / "main-health.json"  # the last `flow health`: DevTest all on main
+OWED = HERE / "specs-owed.json"  # landings that skipped their specs (`flow land --no-studio`), until they pass
 HOLD_MINUTES = 30  # a session's hold on a slot ends after this long without a push or a job
 
 
@@ -365,6 +366,7 @@ PROJECT_DEFAULTS = {
     "ignore": [".lune/**"],
     "reservedPorts": [],
     "devtest": {"timeout": 300},
+    "clip": {"maxMinutes": 10},  # one `flow clip` holds its slot this long at most
     "land": {"checks": []},
     "rules": [],
     "checks": [],
@@ -1193,7 +1195,27 @@ def slot_report(cfg, slot):
         st[slot] = info
         save_state(st)
     running = bool(pid)
-    return sinfo, info, running, connections(sinfo["port"]) if running else 0
+    n = connections(sinfo["port"]) if running else 0
+    if running and bool(n) == ("alone" in info):  # remember since when the server has had no Studio
+        if n:
+            info.pop("alone")
+        else:
+            info["alone"] = time.time()
+        st[slot] = info
+        save_state(st)
+    return sinfo, info, running, n
+
+
+ALONE_AFTER = 5 * 60  # a server this long without a Studio: its place isn't open, and nothing will connect
+
+
+def alone_note(slot, info, n, running=True):
+    """When a slot's server has had no Studio for a while: say so, with the fix. Else ''."""
+    since = (info or {}).get("alone")
+    if not running or n or not since or time.time() - since < ALONE_AFTER:
+        return ""
+    return (f"{slot}'s server has had no Studio for {ago(since).replace(' ago', '')}: no open Studio has its place. "
+            f"`flow open {slot}` opens it and keeps the server")
 
 
 def stop_slot(slot):
@@ -1842,7 +1864,8 @@ def cmd_status(a):
                     f", held by {holder(lease)} (last push or job {ago(lease['at'])})")
         head = f"{slot} {sinfo['label']} port {sinfo['port']} place {sinfo['placeId']}"
         if running:
-            conn = "Studio connected" if n else "NO Studio connected"
+            conn = "Studio connected" if n else "NO Studio connected" + (
+                f" for {ago(info['alone']).replace(' ago', '')} (`flow open {slot}`)" if alone_note(slot, info, n) else "")
             print(f"{head}: running, {conn}, tree {Path(info['worktree']).name}{held}")
         elif listening(sinfo["port"]):
             pid = snapshot()[0][sinfo["port"]]
@@ -1872,6 +1895,8 @@ def cmd_status(a):
         print(f"queue {i}: {e['what']} from {Path(e['tree']).name}" + (f", wants {e['slot']}" if e["slot"] else ""))
     for p in plugin_problems():
         print(p)
+    for line in owed_lines():
+        print(f"main {line}")
     print("(connected = an open TCP connection to the port; heuristic)")
 
 
@@ -2069,11 +2094,14 @@ def cmd_wait(a):
     n = 0
     with busy(f"Waiting for Studio ({sinfo['label']}) to connect on port {sinfo['port']}"):
         while time.time() < end:
-            _, _, running, n = slot_report(cfg, slot)
+            _, info, running, n = slot_report(cfg, slot)
             if not running:
                 die(f"{slot} server is not running. Ask the user to run: flow up {slot}", 2)
             if n:
                 break
+            note = alone_note(slot, info, n)
+            if note:
+                die(note, 3)
             time.sleep(2)
     if not n:
         die(f"timed out after {a.timeout}s waiting for Studio on port {sinfo['port']}", 3)
@@ -2853,6 +2881,9 @@ def may_start(cmd, targets):
     cfg = config()
     for slot in targets:
         _, _, running, n = slot_report(cfg, slot)
+        if running and not n and cmd == "up":
+            die(f"{slot}'s server is up but no open Studio has its place: `flow open {slot}` opens it and keeps "
+                "the server", 2)
         if n or (running and cmd == "up"):
             die(f"{slot} is already up: starting it again would disconnect its Studio", 2)
         lease = leases().get(slot)
@@ -2867,10 +2898,21 @@ def note_started(targets, cfg):
         up = granted_up(g, cfg)
         more = [x for x in targets if x not in up]
         if len(up) + len(more) > g["max"]:
-            die(f"the user allowed {g['max']} slot(s) at once and {', '.join(up) or 'none'} run(s) already", 3)
+            ghosts = [x for x in up if not slot_report(cfg, x)[3]]
+            die(f"the user allowed {g['max']} slot(s) at once and {', '.join(up) or 'none'} run(s) already"
+                + (f"; {', '.join(ghosts)} ha{'s' if len(ghosts) == 1 else 've'} no Studio: `flow down "
+                   f"{' '.join(ghosts)}` frees the seat" if ghosts else "")
+                + f". If the user allowed more, record it: `flow allow up --max {len(up) + len(more)} --slots "
+                  f"{' '.join(dict.fromkeys(g['slots'] + more))} --said \"<their words>\"`", 3)
         g["used"] = up + more
         g.setdefault("starts", []).extend({"slot": x, "at": time.time()} for x in more)
         write_json(GRANT, g)
+
+
+def show_grant(g):
+    return (f"sessions may bring up {g['max']} slot(s) ({', '.join(g['slots'])}) until "
+            f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(g['until']))}: \"{g['said']}\"" if g else
+            "no grant: only the user brings slots up")
 
 
 def cmd_allow(a):
@@ -2880,15 +2922,17 @@ def cmd_allow(a):
         return
     g = grant()
     if a.what is None:
-        print(f"sessions may bring up {g['max']} slot(s) ({', '.join(g['slots'])}) until "
-              f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(g['until']))}: \"{g['said']}\"" if g else
-              "no grant: only the user brings slots up")
+        print(show_grant(g))
         return
     if not a.said or not a.said.strip():
+        if a.max is None and not a.slots:
+            print(show_grant(g))
         die("--said is needed: the user's own words from this session, quoted")
     cfg = config()
     check_slots(cfg, a.slots)
     slots = a.slots or [x for x in cfg["slots"] if slot_report(cfg, x)[2]] or list(cfg["slots"])
+    if a.max is None:
+        a.max = max(2, len(a.slots))  # the slots the user named, all at once
     write_json(GRANT, {"max": a.max, "until": time.time() + a.hours * 3600, "said": a.said.strip(), "at": time.time(),
                        "slots": slots, "session": session_ids(), "used": [], "starts": []})
     print(f"until {time.strftime('%Y-%m-%d %H:%M', time.localtime(time.time() + a.hours * 3600))} sessions may bring up "
@@ -3403,9 +3447,9 @@ def devtest_state(mcp, sid, nonce):
     return (None if m.group(1) == "nil" else m.group(1)), m.group(2) == "done", m.group(3)
 
 
-def devtest_run(mcp, sid, target, stamp, timeout):
+def devtest_run(mcp, sid, target, stamp, timeout, deadline=None):
     """Run one DevTest target and return its result. Setting the same request twice runs it once. timeout: seconds
-    without progress (a whole `all` takes as long as it takes)."""
+    without progress (a whole `all` takes as long as it takes); deadline: a time it must be done by (clips)."""
     nonce = os.urandom(6).hex()
     request = f"{target}@{stamp}#{nonce}"
     mcp.luau(sid, f"workspace:SetAttribute(\"DevTestRun\", {luau_string(request)})", "Server", read_only=True)
@@ -3428,6 +3472,9 @@ def devtest_run(mcp, sid, target, stamp, timeout):
                     raise StudioError(f"lost the run of {target} (last: {last}): {e}", e.kind)
             if time.time() - moved > timeout:
                 raise StudioError(f"{target}: nothing moved for {timeout:g}s (last: {last})", "busy")
+            if deadline and time.time() > deadline:
+                raise StudioError(f"{target} ran past the clip's {project()['clip']['maxMinutes']:g} min "
+                                  f"(flow.json clip.maxMinutes; last: {last})", "busy")
             time.sleep(1)
 
 
@@ -3554,6 +3601,8 @@ def run_tests(a, what, src=None, first=False):
     bound = bound_lane(src or toplevel())
     with lane_doing(bound, "testing", what):
         got = run_targets(a, what, src, first)
+    if got["ok"]:
+        pay_owed(src or toplevel(), a.targets)
     LAST["note"] = f"{got['passed']} passed, {len(got['failed'])} failed" + (f": {', '.join(sorted(got['failed'])[:3])}" if got["failed"] else "")
     if bound and not first:
         own = run_spec(bound[0])["lanes"][bound[1]].get("specs", [])
@@ -3564,9 +3613,53 @@ def run_tests(a, what, src=None, first=False):
     return got
 
 
+RETRY_MAX = 3  # failed cases a single run tries once more; more than that is no flake
+
+
+def retry_cases(runs, known, a):
+    """The cases of a single run (no --repeat) to run once more: a few failures, each a Spec.case DevTest can
+    run alone. One that passes then is flaky, reported apart from passes and failures."""
+    if a.repeat != 1 or getattr(a, "no_retry", False):
+        return []
+    red = [n for n, t in devtest_tally(runs).items() if t["passes"] < t["runs"] and n not in known]
+    return red if 0 < len(red) <= RETRY_MAX and all("." in n for n in red) else []
+
+
+def owe_specs(base, to, specs, tree):
+    """A landing skipped its specs: main owes them until a passing `flow test` (or `flow health`) at or after it."""
+    with lease_lock():
+        owed = load_json(OWED, [])
+        owed.append({"from": base, "to": to, "specs": list(specs) or ["all"], "at": time.time(),
+                     "branch": git_out(["rev-parse", "--abbrev-ref", "HEAD"], tree)})
+        write_json(OWED, owed)
+
+
+def pay_owed(tree, targets):
+    """Specs that passed on code at or after a landing are no longer owed by it. `all` pays everything; an owed
+    `all` (a landing that named no specs) only `all` pays."""
+    if not OWED.exists():
+        return
+    sha = head(Path(tree))
+    with lease_lock():
+        owed, left = load_json(OWED, []), []
+        for e in owed:
+            if run(["git", "merge-base", "--is-ancestor", e["to"], sha], cwd=tree).returncode == 0:
+                e = {**e, "specs": [] if "all" in targets else [x for x in e["specs"] if x not in targets]}
+            if e["specs"]:
+                left.append(e)
+        if left != owed:
+            write_json(OWED, left)
+
+
+def owed_lines():
+    """What main owes, a line per landing that skipped its specs."""
+    return [f"landed without Studio specs {e['from'][:7]}..{e['to'][:7]} ({e['branch']}, {ago(e['at'])}): owes "
+            f"`flow test {' '.join(e['specs'])}`" for e in load_json(OWED, [])]
+
+
 def run_targets(a, what, src, first):
     timeout = a.timeout or project()["devtest"]["timeout"]
-    start, runs, lines = time.time(), [], []
+    start, runs, lines, retries = time.time(), [], [], []
     known = quarantine(src or toplevel())
     with job_studio(what, a, fresh=True, src=src, first=first) as (mcp, sid, slot, job, in_play, stamp):
         since = int(time.time()) if in_play else 0
@@ -3581,9 +3674,16 @@ def run_targets(a, what, src, first):
                         runs.append({"target": target, **devtest_run(mcp, sid, target, stamp, timeout)})
                         if a.repeat > 1:
                             print(f"run {i + 1}/{a.repeat} of {target}: {runs[-1].get('summary') or runs[-1].get('error') or 'done'}")
+                for name in retry_cases(runs, known, a):
+                    print(f"{name} failed: running it once more")
+                    try:
+                        retries.append({"target": name, **devtest_run(mcp, sid, name, stamp, timeout)})
+                    except StudioError as e:
+                        retries.append({"target": name, "error": str(e)})
             finally:
                 lines = console(mcp, sid, since)
-                path = save_results(job, {**data, "seconds": round(time.time() - start, 1), "runs": runs, "console": lines})
+                path = save_results(job, {**data, "seconds": round(time.time() - start, 1), "runs": runs,
+                                          "retries": retries, "console": lines})
         finally:
             if not in_play and a.keep_play and runs:
                 keep_play(slot)
@@ -3597,11 +3697,13 @@ def run_targets(a, what, src, first):
     tally = devtest_tally(runs)
     errors = [f"{r['target']}: {r['error']}" for r in runs if r.get("error")]
     red = {n: t for n, t in tally.items() if t["passes"] < t["runs"]}
-    failed = {n: t for n, t in red.items() if n not in known}
+    again = devtest_tally([r for r in retries if not r.get("error")])
+    flaky = {n: t for n, t in red.items() if n not in known and again.get(n, {}).get("passes")}
+    failed = {n: t for n, t in red.items() if n not in known and n not in flaky}
     if not sum(t["runs"] for t in tally.values()) and not errors:
         errors.append("no case ran" + (": every one was skipped" if tally else ""))
     skipped = sum(t["skipped"] > 0 for t in tally.values())
-    return {**data, "ok": not failed and not errors, "cases": tally, "failed": failed, "errors": errors,
+    return {**data, "ok": not failed and not errors, "cases": tally, "failed": failed, "errors": errors, "flaky": flaky,
             "quarantined": {n: t for n, t in red.items() if n in known}, "skipped": skipped,
             "passed": len(tally) - len(red) - skipped, "leave": quarantine_streaks(tally, known), "console": lines,
             "seconds": round(time.time() - start, 1), "file": str(path), "kept": a.keep_play and not in_play}
@@ -3615,6 +3717,7 @@ def show_tests(a, got):
                 print("  " + e.strip().replace("\n", "\n  "))
 
     cases("FAIL", got["failed"])
+    cases("FLAKY (failed, then passed on retry):", got.get("flaky", {}))
     cases("quarantined, fails:", got["quarantined"])
     for e in got["errors"]:
         print(f"ERROR {e}")
@@ -3626,6 +3729,7 @@ def show_tests(a, got):
     if got["leave"]:
         print(f"passed three times in a row, ready to leave the quarantine: {', '.join(got['leave'])}")
     print(f"{'PASS' if got['ok'] else 'FAILED'}: {got['passed']} case(s) passed, {len(got['failed'])} failed"
+          + (f", {len(got['flaky'])} flaky" if got.get("flaky") else "")
           + (f", {len(got['quarantined'])} quarantined" if got["quarantined"] else "")
           + (f", {got['skipped']} skipped" if got["skipped"] else "") + (f", {a.repeat} runs each" if a.repeat > 1 else "")
           + f" in {got['seconds']:.0f}s ({got['slot']}, {got['stamp']}); {got['file']}")
@@ -3664,6 +3768,19 @@ def setup_code(path):
     return read_raw(path) if path else None
 
 
+AIM = """local yaw, pitch = %s, %s
+local cam = workspace.CurrentCamera
+local _, y = cam.CFrame:ToEulerAnglesYXZ()
+local x = math.rad(pitch or 0)
+cam.CameraType = Enum.CameraType.Scriptable
+cam.CFrame = CFrame.new(cam.CFrame.Position) * CFrame.fromEulerAnglesYXZ(x, if yaw then math.rad(yaw) else y, 0)
+return "aimed" """
+
+
+def luau_number(v):
+    return "nil" if v is None else repr(float(v))
+
+
 @contextlib.contextmanager
 def capture_studio(what, a):
     """A slot in play, with the setup run on the Client: what a clip or a screenshot needs."""
@@ -3678,6 +3795,11 @@ def capture_studio(what, a):
                     run_luau(mcp, sid, setup, "Client")
                 except LuauError as e:
                     die(f"the setup failed: {e}", 1)
+            if getattr(a, "yaw", None) is not None or getattr(a, "pitch", None) is not None:
+                try:
+                    run_luau(mcp, sid, AIM % (luau_number(a.yaw), luau_number(a.pitch)), "Client")
+                except LuauError as e:
+                    die(f"couldn't aim the camera: {e}", 1)
             yield mcp, sid, stamp, slot
         finally:
             if not in_play:
@@ -3703,14 +3825,18 @@ def cmd_shot(a):
 def cmd_clip(a):
     path = capture_path(a.name, ".mp4")
     result = None
+    cap = project()["clip"]["maxMinutes"] * 60
+    if (a.seconds or 0) > cap:
+        die(f"a clip records {cap / 60:g} min at most (flow.json clip.maxMinutes): other sessions wait for the slot", 2)
     with capture_studio("flow clip", a) as (mcp, sid, stamp, _):
         video = {"studio_id": sid, "datamodel_type": "Client"}
         mcp.call("video_capture", {**video, "is_start": True}, 60)
+        end = time.time() + cap
         try:
             if a.with_:
-                result = devtest_run(mcp, sid, a.with_, stamp, a.timeout or project()["devtest"]["timeout"])
+                result = devtest_run(mcp, sid, a.with_, stamp, a.timeout or project()["devtest"]["timeout"], end)
             if a.seconds or not a.with_:
-                time.sleep(a.seconds or 10)
+                time.sleep(max(0, min(a.seconds or 10, end - time.time())))
         finally:
             text = "\n".join(c.get("text", "") for c in mcp.call("video_capture", {**video, "is_start": False}, 120))
     made = video_file(text)
@@ -4195,6 +4321,9 @@ def lane_card(name, lane):
     shown = notes + [l for l in lines if l.get("event") != "note"][-8:]
     for l in sorted(shown, key=lambda l: l["t"]):
         print(f"    {line_text(l)}")
+    if lane_now(e) not in ("landed", "stopped"):
+        print("  heartbeat: `flow lane note \"doing X, Y left\"` at each step of long work (clips, test runs): "
+              "`flow board` shows the last one, so nobody reads your log")
     print(f"  next: {next_step(name, lane, e, spec)}")
 
 
@@ -4285,15 +4414,19 @@ def board(name):
                       "branch": e.get("branch"), "tree": e.get("tree"), "session": (e.get("session") or {}).get("app"),
                       "lastSign": last_sign(name, lane, e), "counts": e.get("counts") or {},
                       "landed": e.get("landed") or [], "report": e.get("report"),
+                      "note": next(({"text": l["text"], "at": l.get("t")} for l in reversed(journal_lines(name, lane))
+                                    if l.get("event") == "note"), None) if lane_now(e) not in ("landed", "stopped") else None,
                       "accept": spec["lanes"][lane].get("accept", [])})
     cfg, ls = config(), leases()
     slots = []
     for slot in cfg["slots"]:
-        _, _, running, n = slot_report(cfg, slot)
+        _, info, running, n = slot_report(cfg, slot)
         lease = ls.get(slot)
         bad = load_json(SICK, {}).get(slot)
         slots.append({"slot": slot, "up": running, "connected": bool(n), "sick": bad["error"] if bad else None,
+                      "aloneSince": (info or {}).get("alone") if alone_note(slot, info, n, running) else None,
                       "job": lease["what"] if job_live(lease) else None,
+                      "jobSince": lease["at"] if job_live(lease) else None,
                       "heldBy": Path(lease["tree"]).name if lease and lease_live(lease) else None})
     with lease_lock():
         queued, landing = waiting(), waiting(LAND)
@@ -4301,6 +4434,7 @@ def board(name):
     return {"run": name, "lanes": lanes, "slots": slots, "queue": [f"{e['what']} ({Path(e['tree']).name})" for e in queued],
             "landing": [Path(e["tree"]).name for e in landing], "health": health,
             "notice": load_json(NOTICE, None), "quarantine": sorted(quarantine(main_checkout())),
+            "owed": load_json(OWED, []),
             "grant": {k: grant()[k] for k in ("max", "until", "said")} if grant() else None}
 
 
@@ -4313,11 +4447,15 @@ def show_board(b):
               + (", STUCK" if l["stuck"] else "")
               + (f", last sign {ago(l['lastSign'])}" if l["lastSign"] and l["state"] not in ("landed", "stopped", "planned") else "")
               + (f", {l['branch']}" if l["branch"] else "")
-              + (f", report {l['report']['status']}" if l["report"] else ""))
+              + (f", report {l['report']['status']}" if l["report"] else "")
+              + (f"\n      note{' ' + ago(l['note']['at']) if l['note'].get('at') else ''}: {l['note']['text']}"
+                 if l.get("note") else ""))
     for x in b["slots"]:
-        print(f"  slot {x['slot']}: " + ("not up" if not x["up"] else "connected" if x["connected"] else "Studio not connected")
+        print(f"  slot {x['slot']}: " + ("not up" if not x["up"] else "connected" if x["connected"] else "Studio not connected"
+                                        + (f" for {ago(x['aloneSince']).replace(' ago', '')}: `flow open {x['slot']}`"
+                                           if x.get("aloneSince") else ""))
               + (f", SICK: {x['sick']}" if x["sick"] else "") + (f", {x['heldBy']}" if x["heldBy"] else "")
-              + (f": {x['job']}" if x["job"] else ""))
+              + (f": {x['job']}" if x["job"] else "") + (f", started {ago(x['jobSince'])}" if x.get("jobSince") else ""))
     if b["queue"]:
         print(f"  queue: {', '.join(b['queue'])}")
     if b["landing"]:
@@ -4328,6 +4466,8 @@ def show_board(b):
               + ", ".join(h["failed"][:5])) + (f"; new since {h['since'][:7]}: {', '.join(h['new'][:5])}" if h.get("new") else ""))
     if b["quarantine"]:
         print(f"  quarantine: {len(b['quarantine'])} case(s)")
+    for line in owed_lines():
+        print(f"  main {line}")
     if b["notice"]:
         print(f"  told the user {clock(b['notice']['at'])}: {b['notice']['msg']}")
     if b["grant"]:
@@ -4564,6 +4704,10 @@ def cmd_land(a):
                 continue
             print(f"landed {base[:7]}..{to[:7]} on main" + (" and pushed" if pushed else " (NOT pushed)"))
             LAST["note"] = f"{base[:7]}..{to[:7]}"
+            if a.no_studio:
+                owe_specs(base, to, specs, tree)
+                print(f"specs owed: {', '.join(specs) or 'all'} (on `flow board` until a `flow test` of them passes "
+                      "at or after this landing)")
             if bound:
                 with lane_edit(*bound) as e:
                     e.setdefault("landed", []).append({"from": base, "to": to, "at": time.time(), "pushed": bool(pushed)})
@@ -4591,6 +4735,11 @@ def land_checks(a, tree, bound, specs):
         die(f"not landed: {what}", 1)
 
     checks = project()["land"]["checks"] + (run_spec(bound[0]).get("checks", []) if bound else [])
+    if checks and not (tree / "sourcemap.json").exists() and (tree / "default.project.json").exists():
+        ok, msg = setup(tree)  # a new worktree: the checks would fail on the missing sourcemap, not on the code
+        print(msg if ok else f"setup failed: {msg}")
+    if not checks:
+        print("WARNING: no land checks: flow.json \"land\": {\"checks\": [...]} names the project's own (lint, types)")
     for cmd in dict.fromkeys(checks):
         print(f"check: {cmd}")
         with busy(cmd):
@@ -4678,6 +4827,8 @@ def show_health(h):
     print(f"main {h['sha'][:7]}: " + ("passes" if h["ok"] else f"{len(h['failed'])} failing: {', '.join(h['failed'])}"))
     if h.get("new"):
         print(f"new since {h['since'][:7]}: {', '.join(h['new'])}. Landed since: `git log --oneline {h['since'][:7]}..{h['sha'][:7]}`")
+    for line in owed_lines():
+        print(f"main {line}")
 
 
 # ---------------- after a restart
@@ -4770,6 +4921,11 @@ def cmd_studio(a):
         for r in rows:
             print(f"{r['slot']}: " + (f"reachable, {r['mode']} mode, studio_id {r['studioId']}" if not r["error"]
                                       else f"not reachable: {r['error']}"))
+            if r["error"]:
+                _, info, running, n = slot_report(cfg, r["slot"])
+                note = alone_note(r["slot"], info, n, running)
+                if note:
+                    print(f"  {note}")
     if why or not any(not r["error"] for r in rows) or (want and rows[0]["error"]):
         sys.exit(4)
 
@@ -5249,6 +5405,7 @@ def main():
     s.add_argument("--repeat", type=int, default=1, help="run the targets this many times, report passes per case")
     s.add_argument("--keep-play", action="store_true", help="leave play running and hold the slot")
     s.add_argument("--timeout", type=float, help="seconds without progress (default 300, flow.json devtest.timeout)")
+    s.add_argument("--no-retry", action="store_true", help="a failed case isn't run once more (to see raw flakiness)")
     job_options(s)
     s.set_defaults(fn=cmd_test)
     for name, fn, text in (("shot", cmd_shot, "a screenshot of play with this worktree's code, saved in clips/"),
@@ -5258,6 +5415,9 @@ def main():
         s.add_argument("--setup", help="a Luau file run on the Client first (camera, overlay)")
         s.add_argument("--seconds", type=float, default=0, help="how long to record (default 10 without --with), or to "
                        "wait before the screenshot")
+        s.add_argument("--yaw", type=float, help="after --setup: turn the camera to this yaw (degrees) and hold it there")
+        s.add_argument("--pitch", type=float, help="after --setup: tilt the camera (degrees, negative looks down) and "
+                       "hold it there, e.g. -45 for something at the character's feet")
         if name == "clip":
             s.add_argument("--with", dest="with_", metavar="Spec.case", help="record while this DevTest target runs")
             s.add_argument("--timeout", type=float, help="seconds the target may go without progress")
@@ -5270,7 +5430,7 @@ def main():
     s.set_defaults(fn=cmd_console)
     s = sub.add_parser("allow", help="`flow allow up`: sessions may bring slots up, when the user said so")
     s.add_argument("what", nargs="?", choices=["up"])
-    s.add_argument("--max", type=int, default=2, help="slots at once (default 2)")
+    s.add_argument("--max", type=int, help="slots at once (default: as many as --slots names, at least 2)")
     s.add_argument("--hours", type=float, default=12, help="for how long (default 12)")
     s.add_argument("--said", help="the user's own words, quoted")
     s.add_argument("--slots", nargs="*", default=[], help="which slots (default: the ones that run now, else all)")
@@ -5298,7 +5458,8 @@ def main():
     s = sub.add_parser("land", help="land this branch on main: rebase, checks, its specs, push; one landing at a time")
     s.add_argument("--spec", nargs="*", help="DevTest specs to run (default: the lane's)")
     s.add_argument("--slot", help="run the specs in this slot")
-    s.add_argument("--no-studio", action="store_true", help="skip the specs (the user said so)")
+    s.add_argument("--no-studio", action="store_true",
+                   help="skip the specs (the user said so): main owes them, on `flow board`, until they pass")
     s.add_argument("--keep-open", action="store_true", help="the lane goes on afterwards")
     s.set_defaults(fn=cmd_land)
     s = sub.add_parser("board", help="a run at a glance: lanes, slots, queues, main's health")

@@ -13,7 +13,7 @@ Through [rokit](https://github.com/rojo-rbx/rokit), pinned per project like ever
 ```toml
 # rokit.toml
 [tools]
-flow = "riesegarder/flow@1.3.0"
+flow = "riesegarder/flow@1.5.0"
 ```
 
 `rokit install`, then `flow --version`. To update a project, bump the version and `rokit install` again.
@@ -127,40 +127,55 @@ flow luau <file | -e code> [--dm Edit|Server|Client] [--play] [--timeout 120] [-
                                        already has this exact commit. --play starts play first and stops it after. Exit 1
                                        the code failed, 3 no slot, Studio busy or timed out, 4 no Studio reachable,
                                        5 stale stamp
-flow test <target ...> [--repeat N] [--keep-play] [--timeout 300] [--slot s] [--no-wait] [--json]
+flow test <target ...> [--repeat N] [--keep-play] [--timeout 300] [--no-retry] [--slot s] [--no-wait] [--json]
                                        (sessions) run DevTest specs (`Spec`, `"Spec.case name"` or `all`) in a slot's Studio
                                        with this worktree's code: takes a slot and pushes like `flow luau`, plays, runs, prints
                                        the failures and the console's errors and warnings outside [DevTest], stops play.
                                        --repeat runs the targets N times in one play and counts each case's passes;
                                        --keep-play leaves play on and holds the slot. --timeout: seconds without progress.
                                        Cases in docs/devtest-quarantine.json ({"Spec.case": {owner, date, reason}}) are
-                                       reported apart and don't fail the run. Everything goes to
+                                       reported apart and don't fail the run. Without --repeat, up to 3 failed cases run
+                                       once more: one that passes then is reported FLAKY, apart from passes and failures,
+                                       and doesn't fail the run (--no-retry: no second run). Everything goes to
                                        `.git/flow/results/<job>.json`. Exit 1 a case failed (or the game didn't start), the
                                        others as `flow luau`
-flow shot <name> [--setup f] [--seconds N]
-flow clip <name> [--setup f] [--with Spec.case] [--seconds 10]
+flow shot <name> [--setup f] [--yaw deg] [--pitch deg] [--seconds N]
+flow clip <name> [--setup f] [--yaw deg] [--pitch deg] [--with Spec.case] [--seconds 10]
                                        (sessions) play with this worktree's code, run the setup on the Client (camera,
                                        overlay), save a screenshot (.jpg) or a video (.mp4; while a DevTest target runs, or
-                                       for some seconds) in `clips/` next to the main checkout, print the path
+                                       for some seconds) in `clips/` next to the main checkout, print the path.
+                                       --yaw/--pitch then fix the camera there (Scriptable; negative pitch looks down, -45
+                                       for something at the feet); a game with its own first-person camera does better
+                                       with its own probe in --setup. A clip holds its slot flow.json clip.maxMinutes (10)
+                                       at most: longer is refused, and a --with target still running then fails the clip
 flow console [slot] [--errors] [--json]
                                        errors and warnings of a slot that is in play; takes no slot
 flow land [--spec S ...] [--keep-open] [--no-studio]
                                        (sessions) land this branch on main, one landing at a time: local main to origin/main,
                                        rebase (Blink output is made again, never merged), flow.json land.checks, the lane's
                                        DevTest specs, fast-forward main, push. Exit 1 a check or spec failed, 2 conflicts or
-                                       uncommitted files (nothing changed)
+                                       uncommitted files (nothing changed). A worktree without sourcemap.json gets setup
+                                       before the checks; no land.checks at all is warned about. --no-studio (the user said
+                                       to be fast) skips the specs, and main owes them: `flow board`, `flow status` and
+                                       `flow health` list "landed without Studio specs ...: owes `flow test X`" until a
+                                       `flow test` of them (`all` for a landing that named none) passes at or after it
 flow health [--watch]                  DevTest `all` on main in its own worktree; remembers what is newly failing and since
                                        which commit. --watch: after every landing, returns when something new fails
 flow run start <file> | list | close <run>
 flow lane start <run> <lane> | note "..." | report ok|needs_human|failed --summary "..." | stop | block | retry | show
 flow gate [--wait] [--land]            parallel runs (below)
 flow board [--wait-event] [--json], flow why [run lane], flow report <run> [--out f]
+                                       (board: each lane's last `flow lane note`, each slot's job and how long it's run)
 flow resume [--run r]                  after a restart of the PC, the app or a session: removes locks a crash left, brings
                                        slots back (when allowed), prints the lane's card, or where every lane is and what next
-flow allow up --said "..." [--max 2] [--hours 12] [--slots s ...] | --off
-                                       the user's words that sessions may bring slots up; without them only the user does
+flow allow up --said "..." [--max N] [--hours 12] [--slots s ...] | --off
+                                       the user's words that sessions may bring slots up; without them only the user does.
+                                       --max defaults to the number of --slots named (at least 2). `flow allow` shows the
+                                       grant. A refusal names slots up without a Studio and the --max that would fit
 flow studio check [slot] [--json]      which slots' Studios flow can reach, their mode and the exe it uses; reads only,
-                                       exit 4 when none (or that slot) is reachable
+                                       exit 4 when none (or that slot) is reachable. A slot whose server has had no Studio
+                                       for 5 minutes says so, with `flow open <slot>` (opens the place, keeps the server);
+                                       status, board, `flow wait` (exits 3 then) and agents' `flow up` say the same
 flow verify [slot] [--timeout 20]      (sessions) read the last push's stamp back from Studio: exit 0 synced, 5 Studio has
                                        another stamp (Rojo isn't syncing), 6 flow couldn't read it
 flow release [slot]                    (sessions) end this worktree's hold (it ends by itself after 30 min without a push or
