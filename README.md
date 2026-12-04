@@ -198,7 +198,9 @@ flow verify [slot] [--timeout 20]      (sessions) read the last push's stamp bac
 flow release [slot]                    (sessions) end this worktree's hold (it ends by itself after 30 min without a push or
                                        job; a running job keeps the slot until it's done); naming a slot frees any slot (yours only)
 flow release --stale [--older-than 2]  free every slot whose session saw no push for 2 hours or whose worktree is gone
-flow down [slot ... | all]             stop those slots' rojo servers; `down all` (or --all) stops every one
+flow down [slot ... | all]             stop those slots' rojo servers and close their places in Studio (like the window's
+                                       X: unsaved work still asks first); `down all` (or --all) does every one
+flow down ... --no-close               stop the servers, keep the places open in Studio
 flow down --port N                     stop whatever rojo listens on port N (a stale server `flow status` warns about)
 flow restart [slot ...] [--all]        restart the running servers (or the named ones) on their current stage;
                                        up, restart and update all regenerate Blink before serving

@@ -46,7 +46,7 @@ from flowui import busy
 
 print = flowui.say  # colored output, plain when piped
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: no subprocess ever pops up a console window
 
@@ -1502,12 +1502,82 @@ def cmd_down(a):
         if set(names) - {"all"}:
             die("`down all` stops every slot; it takes no slot names")
         names = list(dict.fromkeys(list(cfg["slots"]) + list(state())))  # also servers whose slot left the config
+        studios = {} if a.no_close else slot_studios(cfg, names)
         stopped = [n for n in names if stop_slot(n)]
         print(f"stopped {', '.join(stopped)}" if stopped else "nothing was running")
+        close_studios(studios)
         return
     check_slots(cfg, names)
-    for slot in names or [pick_slot(cfg, None)[0]]:
+    names = names or [pick_slot(cfg, None)[0]]
+    studios = {} if a.no_close else slot_studios(cfg, names)
+    for slot in names:
         print(f"stopped {slot}" if stop_slot(slot) else f"{slot} was not running")
+    close_studios(studios)
+
+
+STUDIO_EXE = "robloxstudiobeta.exe"
+PLACE_ARG = re.compile(r"placeId[:=\s]+(\d+)", re.I)
+
+
+def studios_with(table, place_id, clients=()):
+    """Pids in a process_table() of the Studios that have place_id open: its launch link names the place. A Studio
+    whose link names no place (opened from its start page) counts when it's in clients, the pids connected to the
+    slot's server."""
+    found = []
+    for pid, (_, line) in table.items():
+        m = re.match(r'\s*"([^"]+)"|\s*(\S+)', line or "")
+        if not m or Path(m.group(1) or m.group(2)).name.lower() != STUDIO_EXE:
+            continue
+        places = {int(p) for p in PLACE_ARG.findall(line)}
+        if int(place_id) in places or (not places and pid in clients):
+            found.append(pid)
+    return sorted(found)
+
+
+def port_clients(port):
+    """Pids with an open connection to this local port."""
+    pids = set()
+    for line in run(["netstat", "-ano", "-p", "TCP"]).stdout.splitlines():
+        parts = line.split()
+        if (len(parts) == 5 and parts[0] == "TCP" and parts[3] == "ESTABLISHED" and parts[4].isdigit()
+                and parts[2].rsplit(":", 1)[-1] == str(port)):
+            pids.add(int(parts[4]))
+    return pids
+
+
+def slot_studios(cfg, slots):
+    """{slot: Studio pids} for the slots' places. Read before the servers stop: their connections tell which
+    Studio opened from its start page has the place."""
+    slots = [s for s in slots if s in cfg["slots"]]
+    if not WINDOWS or not slots:
+        return {}
+    table = process_table(STUDIO_EXE)
+    if not table:
+        return {}
+    found = {s: studios_with(table, cfg["slots"][s]["placeId"], port_clients(cfg["slots"][s]["port"])) for s in slots}
+    return {s: pids for s, pids in found.items() if pids}
+
+
+CLOSE_WAIT = 15  # seconds Studio gets to close before flow says it's still open (a save question holds it)
+
+
+def close_studios(studios):
+    """Close the Studios like the window's X does: one with unsaved work asks first, and stays open until answered."""
+    if not studios:
+        return
+    pending = {pid for pids in studios.values() for pid in pids}
+    for pid in pending:
+        run(["taskkill", "/PID", str(pid)])
+    end = time.time() + CLOSE_WAIT
+    with busy("Closing Studio"):
+        while pending and time.time() < end:
+            time.sleep(0.5)
+            pending &= set(snapshot(fresh=True)[2])
+    for slot, pids in studios.items():
+        if any(p in pending for p in pids):
+            print(f"{slot}'s Studio is still open: it may be asking to save. Answer it, or close it yourself")
+        else:
+            print(f"closed {slot}'s Studio")
 
 
 def pull_main(main):
@@ -1630,9 +1700,11 @@ def cmd_ports(a):
         notify("flow: connect Studio on the new ports", port_list(moves))
 
 
-def process_table():
-    """{pid: (parent pid, command line)} for every process, via CIM."""
-    ps = ("Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }")
+def process_table(name=None):
+    """{pid: (parent pid, command line)} for every process (or every one with this exe name), via CIM."""
+    where = f" -Filter \"Name='{name}'\"" if name else ""
+    ps = (f"Get-CimInstance Win32_Process{where} | ForEach-Object "
+          "{ \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }")
     p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True,
                        text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
     table = {}
@@ -6490,10 +6562,11 @@ def main():
     s = sub.add_parser("port", help="print a slot's port (`main`: the main place's), for scripts")
     s.add_argument("slot", nargs="?")
     s.set_defaults(fn=cmd_port)
-    s = sub.add_parser("down", help="stop slots' servers, or every server with `down all`")
+    s = sub.add_parser("down", help="stop slots' servers and close their places in Studio, or every one with `down all`")
     s.add_argument("slots", nargs="*", help="slot names, or all")
     s.add_argument("--slot", help=argparse.SUPPRESS)
     s.add_argument("--all", action="store_true", help="stop every slot's server")
+    s.add_argument("--no-close", action="store_true", help="keep the places open in Studio")
     s.add_argument("--port", type=int, help="stop whatever rojo listens on this port (a stale server)")
     s.set_defaults(fn=cmd_down)
 

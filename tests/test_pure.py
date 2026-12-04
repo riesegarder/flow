@@ -23,6 +23,22 @@ def test_a_target_that_fails_the_same_way_twice_is_one_failure():
     assert flow.failing({"error": "lost the run"}) == (("error", "lost the run"),)
 
 
+def test_down_closes_only_the_studios_with_the_slots_place():
+    studio = r"C:\Roblox\Versions\v1\RobloxStudioBeta.exe"
+    table = {
+        10: (1, f"{studio} roblox-studio:1+launchmode:edit+task:EditPlace+placeId:82700716017263+universeId:5"),
+        11: (1, f'"{studio}" roblox-studio:1+launchtime:9+userId:7+launchmode:edit+task:EditPlace+placeId:1001+u'),
+        12: (1, f"{studio} roblox-studio:1+launchmode:edit+placeId:182700716017263+universeId:5"),  # longer id
+        13: (1, f"{studio}"),  # opened from Studio's start page
+        14: (1, r"C:\Roblox\Versions\v1\RobloxStudioLauncherBeta.exe roblox-studio:1+placeId:82700716017263"),
+        15: (1, "powershell -Command placeId:82700716017263"),
+    }
+    assert flow.studios_with(table, 82700716017263) == [10]
+    assert flow.studios_with(table, 1001) == [11]
+    assert flow.studios_with(table, 1001, clients={11, 13, 12}) == [11, 13]  # 12 names another place
+    assert flow.studios_with(table, 5) == []
+
+
 class Closed(io.StringIO):
     def write(self, s):
         raise OSError(22, "Invalid argument")
