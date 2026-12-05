@@ -39,14 +39,14 @@ import tempfile
 import threading
 import time
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import flowui
 from flowui import busy
 
 print = flowui.say  # colored output, plain when piped
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: no subprocess ever pops up a console window
 
@@ -1526,7 +1526,7 @@ def studios_with(table, place_id, clients=()):
     found = []
     for pid, (_, line) in table.items():
         m = re.match(r'\s*"([^"]+)"|\s*(\S+)', line or "")
-        if not m or Path(m.group(1) or m.group(2)).name.lower() != STUDIO_EXE:
+        if not m or PureWindowsPath(m.group(1) or m.group(2)).name.lower() != STUDIO_EXE:
             continue
         places = {int(p) for p in PLACE_ARG.findall(line)}
         if int(place_id) in places or (not places and pid in clients):
