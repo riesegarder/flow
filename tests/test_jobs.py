@@ -449,3 +449,13 @@ def test_a_tap_that_stops_answering_is_replaced(world):
     assert rc == 0, err
     text = open(out["log"], encoding="utf-8").read()
     assert "the Client tap stopped answering" in text and "game started" in text
+
+
+def test_shards_run_on_both_slots_and_join_their_results(world):
+    rc, out, err = devtest(world, world.session("a"), "Good", "Bad", "Flaky", "--shards", "2")
+    assert rc == 1 and out["slot"] in ("s1+s2", "s2+s1"), err
+    assert set(out["cases"]) >= {"Good.one", "Bad.fails", "Flaky.sometimes"} and list(out["failed"]) == ["Bad.fails"]
+    assert len(out["log"]) == 2 and "[shard 1]" in err and "[shard 2]" in err
+    assert {s["mode"] for s in world.studios().values()} == {"Edit"} and world.state("leases.json") == {}
+    rc, text, _ = world.flow(world.session("b"), "test", "Good", "Flaky", "--shards", "2")
+    assert "2 shard(s)" in text and "case(s) passed" in text

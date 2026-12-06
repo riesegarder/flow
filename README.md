@@ -130,7 +130,7 @@ flow luau <file | -e code> [--dm Edit|Server|Client] [--play] [--plugin] [--time
                                        their live state; --plugin runs it as Studio's command bar does (its own fresh module
                                        copies, plugin APIs). Edit runs as a plugin. Exit 1 the code failed, 3 no slot,
                                        Studio busy or timed out, 4 no Studio reachable, 5 stale stamp
-flow test <target ...> [--repeat N] [--keep-play] [--timeout 300] [--no-retry] [--slot s] [--no-wait] [--json]
+flow test <target ...> [--repeat N] [--keep-play] [--timeout 300] [--no-retry] [--shards N] [--slot s] [--no-wait] [--json]
                                        (sessions) run DevTest specs (`Spec`, `"Spec.case name"` or `all`) in a slot's Studio
                                        with this worktree's code: takes a slot and pushes like `flow luau`, plays, runs, prints
                                        the failures and the console's errors and warnings outside [DevTest], stops play.
@@ -140,7 +140,9 @@ flow test <target ...> [--repeat N] [--keep-play] [--timeout 300] [--no-retry] [
                                        reported apart and don't fail the run. Without --repeat, up to 3 failed cases run
                                        once more: one that passes then is reported FLAKY, apart from passes and failures,
                                        and doesn't fail the run (--no-retry: no second run). Everything goes to
-                                       `.git/flow/results/<job>.json`. The last lines before the totals say why each case
+                                       `.git/flow/results/<job>.json`. --shards N splits the targets (`all`: every spec) into
+                                       N parallel jobs, each on its own slot, by how long each spec took last time, and
+                                       joins their results. The last lines before the totals say why each case
                                        failed (its first error line). Exit 1 a case failed (or the game didn't start), the
                                        others as `flow luau`
 flow shot <name> [--setup f] [--yaw deg] [--pitch deg] [--seconds N]
@@ -169,7 +171,7 @@ flow land [--spec S ...] [--no-studio] [--cancel]
                                        to be fast) skips the specs, and main owes them: `flow board`, `flow status` and
                                        `flow health` list "landed without Studio specs ...: owes `flow test X`" until a
                                        `flow test` of them (`all` for a landing that named none) passes at or after it
-flow health [--watch]                  DevTest `all` on main in its own worktree; remembers what is newly failing and since
+flow health [--watch] [--shards N]     DevTest `all` on main in its own worktree; remembers what is newly failing and since
                                        which commit. --watch: after every landing, returns when something new fails. When
                                        main moved only in files Studio never sees (flow.json health.ignore, default
                                        docs/** and **/*.md), the last result stands and nothing runs

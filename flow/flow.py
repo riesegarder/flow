@@ -4068,7 +4068,7 @@ def run_tests(a, what, src=None, first=False):
         pay_owed(src or toplevel(), a.targets)
     LAST["note"] = f"{got['passed']} passed, {len(got['failed'])} failed" + (
         ": " + ", ".join(f"{n} ({reason(got['failed'][n], 100)})" for n in sorted(got["failed"])[:3]) if got["failed"] else "")
-    if bound and not first:
+    if bound and not first and not os.environ.get("FLOW_SHARD"):
         own = run_spec(bound[0])["lanes"][bound[1]].get("specs", [])
         red = sorted(n for n in got["failed"] if n.split(".", 1)[0] in {x.split(".", 1)[0] for x in own})
         ran = any(t.split(".", 1)[0] in {x.split(".", 1)[0] for x in own} or t == "all" for t in a.targets)
@@ -4196,6 +4196,100 @@ def reason(t, width=200):
     return "no message"
 
 
+def spec_seconds(tree):
+    """{Spec: seconds} its cases took in the newest results that ran it, for splitting runs into even shards."""
+    out = {}
+    folder = HERE / "results"
+    for f in sorted(folder.glob("*.json"), key=lambda x: x.stat().st_mtime) if folder.exists() else []:
+        data = load_json(f, {})
+        took = {}
+        for r in data.get("runs") or []:
+            for c in devtest_cases(r):
+                spec = c["name"].split(".", 1)[0]
+                took[spec] = took.get(spec, 0) + (c["seconds"] or 0)
+        out.update(took)
+    return out
+
+
+def shard_targets(targets, tree, n):
+    """The targets in n groups of about the same time: `all` becomes every spec, a "Spec.case" stays whole."""
+    if "all" in targets:
+        pats = [glob_re(g) for g in project()["tests"]["devtest"]]
+        files = git_out(["ls-files", "--cached", "--others", "--exclude-standard"], tree).splitlines()
+        targets = sorted({Path(f).stem for f in files if any(r.match(f) for r in pats)})
+    took = spec_seconds(tree)
+    groups = [[] for _ in range(max(1, min(n, len(targets))))]
+    load = [0.0] * len(groups)
+    for t in sorted(targets, key=lambda t: -took.get(t.split(".", 1)[0], 30)):
+        i = load.index(min(load))
+        groups[i].append(t)
+        load[i] += took.get(t.split(".", 1)[0], 30)
+    return [g for g in groups if g]
+
+
+def run_sharded(a, what, src=None, first=False):
+    """Run the targets as parallel `flow test` jobs, one per shard, each on its own slot, and join their results."""
+    tree = src or toplevel()
+    groups = shard_targets(a.targets, tree, a.shards)
+    me = [sys.executable] + ([] if getattr(sys, "frozen", False) else [sys.argv[0]])
+    print(f"{len(groups)} shard(s): " + "; ".join(" ".join(g) for g in groups))
+    procs = []
+    for g in groups:
+        cmd = me + ["test", *g, "--json", "--repeat", str(a.repeat)] + (["--timeout", str(a.timeout)] if a.timeout else []) \
+            + (["--no-retry"] if getattr(a, "no_retry", False) else []) + (["--first"] if first else [])
+        procs.append(subprocess.Popen(cmd, cwd=tree, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                      encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
+                                      env={**os.environ, "FLOW_SHARD": "1", "FLOW_NO_SPINNER": "1"}))
+    got = {"ok": True, "cases": {}, "failed": {}, "errors": [], "flaky": {}, "quarantined": {}, "skipped": 0, "passed": 0,
+           "leave": [], "console": [], "seconds": 0, "file": [], "log": [], "slot": [], "stamp": None, "kept": False,
+           "targets": a.targets}
+    for i, (g, p) in enumerate(zip(groups, procs), 1):
+        out, err = p.communicate()
+        for line in err.splitlines():
+            if line.strip() and not line.startswith("full output:"):
+                flowui.builtins.print(f"[shard {i}] {line}", file=sys.stderr)
+        try:
+            one = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            got["ok"] = False
+            got["errors"].append(f"shard {i} ({' '.join(g)}) ended without a result (exit {p.returncode}): "
+                                 + (err.strip().splitlines() or ["no output"])[-1][:300])
+            continue
+        got["ok"] = got["ok"] and one["ok"]
+        for key in ("cases", "failed", "flaky", "quarantined"):
+            got[key].update(one.get(key) or {})
+        got["errors"] += one.get("errors") or []
+        got["console"] += one.get("console") or []
+        got["leave"] += one.get("leave") or []
+        got["skipped"] += one.get("skipped", 0)
+        got["passed"] += one.get("passed", 0)
+        got["seconds"] = max(got["seconds"], one.get("seconds", 0))
+        got["stamp"] = got["stamp"] or one.get("stamp")
+        for key in ("file", "log", "slot"):
+            if one.get(key):
+                got[key].append(one[key])
+    got["file"], got["slot"] = ", ".join(got["file"]), "+".join(got["slot"])
+    seen = {}
+    for c in got["console"]:  # every shard's game says the same things at its start: each line once, counts summed
+        key = (c["dm"], c["kind"], c["text"])
+        if key in seen:
+            seen[key]["count"] += c["count"]
+        else:
+            seen[key] = dict(c)
+    got["console"] = list(seen.values())
+    LAST["note"] = f"{got['passed']} passed, {len(got['failed'])} failed in {len(groups)} shards" + (
+        ": " + ", ".join(f"{n} ({reason(got['failed'][n], 100)})" for n in sorted(got["failed"])[:3]) if got["failed"] else "")
+    if got["ok"] and "all" in a.targets:
+        pay_owed(tree, ["all"])
+    bound = bound_lane(tree)
+    if bound and not first:
+        own = {x.split(".", 1)[0] for x in run_spec(bound[0])["lanes"][bound[1]].get("specs", [])}
+        red = sorted(n for n in got["failed"] if n.split(".", 1)[0] in own)
+        if red or (got["ok"] and any(t.split(".", 1)[0] in own or t == "all" for t in a.targets)):
+            count_red(*bound, code_id(tree), red)
+    return got
+
+
 def show_tests(a, got):
     def cases(word, some):
         for name, t in some.items():
@@ -4233,7 +4327,10 @@ def cmd_test(a):
         die("flow test <Spec | \"Spec.case name\" | all> [...]")
     if a.repeat < 1:
         die("--repeat needs 1 or more")
-    got = run_tests(a, "flow test " + " ".join(a.targets))
+    if a.shards > 1 and (a.keep_play or a.slot):
+        die("--shards runs on several slots: not with --keep-play or --slot", 2)
+    got = (run_sharded(a, "flow test " + " ".join(a.targets)) if a.shards > 1 else
+           run_tests(a, "flow test " + " ".join(a.targets), first=a.first))
     if a.json:
         sys.stdout.write(json.dumps(got) + "\n")
     else:
@@ -6460,7 +6557,7 @@ def cmd_land(a):
         print(f"{bound[1]} stays open for more landings: `flow lane report ok --summary \"...\"` when it is done "
               "(that opens the gates of the lanes after it)")
     h = load_json(HEALTH, None)
-    if not bound and (not h or h["sha"] != head(main)):
+    if not bound and (not h or h["sha"] != head(main)) and not (h and only_docs(main, h["sha"], head(main))):
         print("main's health isn't measured yet at this commit: run `flow health` (DevTest all on main) in the "
               "background")
 
@@ -6603,8 +6700,9 @@ def cmd_health(a):
             run(["git", "worktree", "add", "--quiet", "--force", "--detach", str(tree), sha], cwd=main, check=True)
         run(["git", "checkout", "--quiet", "--force", "--detach", sha], cwd=tree, check=True)
         job = argparse.Namespace(targets=a.targets or ["all"], repeat=1, keep_play=False, timeout=None, slot=a.slot,
-                                 no_wait=False, json=False)
-        got = run_tests(job, "flow health", src=tree, first=True)
+                                 no_wait=False, json=False, shards=a.shards, no_retry=False)
+        got = (run_sharded(job, "flow health", src=tree, first=True) if a.shards > 1 and not a.slot else
+               run_tests(job, "flow health", src=tree, first=True))
         failed = sorted(got["failed"]) + got["errors"]
         before = set((last or {}).get("failed", []))
         data = {"sha": sha, "since": last["sha"] if last else sha, "at": time.time(), "ok": got["ok"], "failed": failed,
@@ -7325,6 +7423,9 @@ def main():
     s.add_argument("--keep-play", action="store_true", help="leave play running and hold the slot")
     s.add_argument("--timeout", type=float, help="seconds without progress (default 300, flow.json devtest.timeout)")
     s.add_argument("--no-retry", action="store_true", help="a failed case isn't run once more (to see raw flakiness)")
+    s.add_argument("--shards", type=int, default=1, help="split the targets (`all`: every spec) into this many parallel "
+                   "jobs, each on its own slot, by how long each spec took last time")
+    s.add_argument("--first", action="store_true", help=argparse.SUPPRESS)  # a health shard keeps health's queue place
     job_options(s)
     s.set_defaults(fn=cmd_test)
     for name, fn, text in (("shot", cmd_shot, "a screenshot of play with this worktree's code, saved in clips/"),
@@ -7415,6 +7516,7 @@ def main():
     s.add_argument("--watch", action="store_true", help="after every landing, until something new fails (the keeper's)")
     s.add_argument("--force", action="store_true", help="also when this commit was measured")
     s.add_argument("--slot")
+    s.add_argument("--shards", type=int, default=1, help="split DevTest over this many slots at once (see flow test)")
     s.set_defaults(fn=cmd_health)
     s = sub.add_parser("resume", help="after a restart: bring slots back (when allowed), say where every lane is")
     s.add_argument("--run")
