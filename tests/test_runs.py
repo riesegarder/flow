@@ -206,12 +206,34 @@ def test_red_tests_past_the_cap_block_the_lane(world):
         assert world.flow(tree, "test", "Bad")[0] == 1
     assert entry(world, "one")["counts"]["redTests"] == 1
     commit(tree, "fix.luau")
-    assert world.flow(tree, "test", "Bad")[0] == 1
+    assert world.flow(tree, "test", "Bad")[0] == 1  # a change, and the same case fails the same way
     e = entry(world, "one")
     assert (e["state"], e["reason"]) == ("blocked", "red_test_cap")
-    assert "2 times in a row" in world.flow(world.main, "board")[1]
+    board = world.flow(world.main, "board")[1]
+    assert "2 times in a row" in board and "Bad.fails" in board
     assert world.flow(world.main, "lane", "retry", "r1", "one")[0] == 0
     assert entry(world, "one")["counts"] == {}
+
+
+def test_red_runs_that_change_what_fails_are_iterating_not_stuck(world):
+    spec = json.loads(json.dumps(RUN))
+    spec["limits"] = {"redTests": 2}
+    spec["lanes"]["one"]["specs"] = ["Bad", "Feat"]
+    start_run(world, spec)
+    tree = lane(world, "one")
+    assert world.flow(tree, "test", "Bad")[0] == 1
+    (tree / "DevTest" / "Specs").mkdir(parents=True)
+    (tree / "DevTest" / "Specs" / "Feat.luau").write_text('return { cases = { { name = "needs the feature" } } }\n')
+    commit(tree, "spec.luau")
+    assert world.flow(tree, "test", "Bad", "Feat")[0] == 1  # two fail now: something else, it starts again
+    commit(tree, "feature.luau")
+    assert world.flow(tree, "test", "Bad", "Feat")[0] == 1  # one again: fewer
+    assert entry(world, "one")["counts"]["redTests"] == 1 and entry(world, "one")["state"] == "coding"
+    (tree / "b.luau").write_text("return 2\n")  # an uncommitted change is a change too
+    assert world.flow(tree, "test", "Bad", "Feat")[0] == 1
+    assert entry(world, "one")["state"] == "blocked"
+    assert world.flow(world.main, "lane", "retry", "r1", "one")[0] == 0
+    assert world.flow(tree, "test", "Good")[0] == 0 and entry(world, "one")["counts"] == {}
 
 
 def test_a_quiet_lane_is_stuck_once(world):
@@ -468,7 +490,7 @@ def test_a_session_goes_on_from_the_files(world):
     assert "test Bad: exit 1" in out and "next: its last `flow test Bad` failed" in out
     assert "accept: it works" in out and entry(world, "one")["session"]["app"] == "local_new"
     rc, out, _ = world.flow(world.main, "resume")
-    assert "one: session local_new" in out and "two: no session" in out
+    assert "one: worktree" in out and "two: not started" in out
 
 
 def test_a_state_file_broken_by_a_power_cut_is_restored(world):
@@ -741,7 +763,7 @@ def test_ready_lanes_wake_the_coordinator_and_the_coordinator_may_let_one_land_e
     world.flow(world.main, "board", "--wait-event", "--lanes", "--timeout", "0.05")
     assert world.flow(one, "lane", "report", "ok", "--summary", "done", "--unmapped", "a test lane")[0] == 0
     rc, out, _ = world.flow(world.main, "board", "--wait-event", "--lanes", "--timeout", "1")
-    ready = out.split("ready to start (gate open, no session yet): ")[1].split("\n")[0]
+    ready = out.split("ready to start (gate open, not started): ")[1].split("\n")[0]
     assert "lane two ready" in out and "two" in ready, out
     three = lane(world, "three")
     world.flow(world.main, "lane", "retry", "r1", "one", "--reason", "more")
@@ -751,3 +773,93 @@ def test_ready_lanes_wake_the_coordinator_and_the_coordinator_may_let_one_land_e
     assert world.flow(world.main, "lane", "allow-land", "r1", "three", "--reason", "only its own files")[0] == 0
     rc, out, err = world.flow(three, "land")
     assert rc == 0 and "landed" in out, out + err
+
+
+def test_a_lane_cut_from_an_older_main_moves_up_at_start(world):
+    start_run(world)
+    tree = world.session("one")
+    commit(world.main, "newer.luau")
+    rc, out, err = world.flow(tree, "lane", "start", "r1", "one")
+    assert rc == 0 and "moved up to main" in out, out + err
+    assert (tree / "newer.luau").exists()
+    other = world.session("three")  # its own commit: left alone
+    commit(other, "mine.luau")
+    commit(world.main, "newest.luau")
+    rc, out, _ = world.flow(other, "lane", "start", "r1", "three")
+    assert rc == 0 and "moved up" not in out and not (other / "newest.luau").exists()
+
+
+def test_the_board_speaks_of_agents_not_sessions(world):
+    start_run(world)
+    out = world.flow(world.main, "board")[1] + world.flow(world.main, "resume")[1]
+    assert "session" not in out.replace("Claude Code sessions", ""), out
+
+
+DOCS = {"run": "r1", "lanes": {"one": {"accept": [{"text": "baseline numbers", "doc": "docs/baseline.md"}]}}}
+
+
+def test_a_doc_accept_item_needs_its_file_committed(world):
+    path = world.root / "r1.json"
+    path.write_text(json.dumps(DOCS))
+    rc, out, err = world.flow(world.main, "run", "check", str(path))
+    assert "not mapped" not in out + err, out + err
+    start_run(world, DOCS)
+    one = lane(world, "one")
+    rc, out, _ = world.flow(one, "lane", "report", "ok", "--summary", "done")
+    assert rc == 2 and "docs/baseline.md isn't committed" in out, out
+    (one / "docs").mkdir()
+    commit(one, "docs/baseline.md", "numbers\n")
+    rc, out, err = world.flow(one, "lane", "report", "ok", "--summary", "done")
+    assert rc == 0, out + err
+    assert "doc docs/baseline.md" in world.flow(world.main, "report", "r1")[1]
+
+
+def test_lanes_queue_posts_and_the_coordinator_sends_them(world):
+    start_run(world)
+    one = lane(world, "one")
+    rc, _, err = world.flow(world.main, "post", "hello")
+    assert rc == 2 and "for lanes" in err
+    clip = one / "clip.mp4"
+    clip.write_bytes(b"mp4")
+    world.flow(world.main, "board", "--wait-event", "--timeout", "0.05")  # what happened so far is seen
+    waiting = world.start(world.main, "board", "--wait-event", "--timeout", "2")
+    time.sleep(3)
+    rc, out, err = world.flow(one, "post", "grid landed, clip attached", "--file", str(clip))
+    assert rc == 0 and "queued" in out, out + err
+    assert "new post from a lane" in waiting.communicate(timeout=240)[0]
+    assert "1 queued by lanes" in world.flow(world.main, "board")[1]
+    got = json.loads(world.flow(world.main, "posts", "--json")[1])
+    assert [(x["lane"], x["text"], x["files"]) for x in got] == [("one", "grid landed, clip attached", [str(clip)])]
+    rc, out, _ = world.flow(world.main, "posts")
+    assert "ctx post" in out and str(clip) in out
+    assert world.flow(world.main, "posts", "sent", got[0]["id"])[0] == 0
+    assert json.loads(world.flow(world.main, "posts", "--json")[1]) == []
+    assert "queued by lanes" not in world.flow(world.main, "board")[1]
+
+
+def guard(world, tree, command, **more):
+    p = subprocess.run([sys.executable, str(TESTS / "drive.py"), "hook", "post-guard"], cwd=tree, env=world.env(),
+                       input=json.dumps({"cwd": str(tree), "tool_name": "Bash", "tool_input": {"command": command}, **more}),
+                       capture_output=True, text=True, encoding="utf-8", creationflags=NO_WINDOW)
+    assert p.returncode == 0, p.stderr
+    return json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"] if p.stdout.strip() else None
+
+
+def test_only_the_coordinator_posts(world):
+    start_run(world)
+    one = lane(world, "one")
+    assert guard(world, world.main, 'ctx post "status"') is None
+    assert guard(world, one, 'cd x && ctx post "landed"') == "deny"
+    assert guard(world, world.main, "ctx post hi", agent_id="a1", agent_type="feature-builder") == "deny"
+    assert guard(world, one, "ctx pulse") is None and guard(world, one, "flow post hi") is None
+
+
+def test_health_keeps_its_result_when_only_docs_changed(world):
+    assert world.flow(world.main, "health", "Good")[0] == 0
+    runs = sum(s.get("plays", 0) for s in world.studios().values())
+    (world.main / "docs").mkdir()
+    commit(world.main, "docs/notes.md", "words\n")
+    rc, out, err = world.flow(world.main, "health")
+    assert rc == 0 and "its result stands" in out, out + err
+    assert sum(s.get("plays", 0) for s in world.studios().values()) == runs
+    assert world.state("main-health.json")["sha"] == out_of("git", "rev-parse", "HEAD", cwd=world.main)

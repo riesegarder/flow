@@ -25,10 +25,13 @@ def test_runs_with_this_worktrees_code(world):
 
 def test_the_same_code_isnt_pushed_again(world):
     tree = world.session("a")
-    assert "pushed" in luau(world, tree)[2]
-    assert "pushed" not in luau(world, tree)[2]
+    def pushed():
+        return any(l.startswith("pushed") for l in luau(world, tree)[2].splitlines())
+
+    assert pushed()
+    assert not pushed()
     (tree / "a.luau").write_text("return 3\n")  # uncommitted: the stamp can't tell, so push
-    assert "pushed" in luau(world, tree)[2]
+    assert pushed()
 
 
 def test_plain_output_is_only_the_result(world):
@@ -321,7 +324,8 @@ def test_devtest_survives_a_lost_call_and_runs_once(world, how):
     world.connect("s1")
     tree = world.session("a")
     assert luau(world, tree)[0] == 0
-    world.fail(execute_luau=["pass", "pass", "pass", how])  # the stamp, the play mark, ready, then the request
+    # the stamp, the play mark, the output taps and their first takes (Server, Client), ready, then the request
+    world.fail(execute_luau=["pass"] * 7 + [how])
     rc, out, err = devtest(world, tree, "Good.one")
     assert rc == 0, err
     assert world.studio("s1")["requests"] == 1
@@ -377,3 +381,59 @@ def test_a_lock_left_by_a_killed_flow_is_taken_over(world):
     world.write_state("leases.lock", {"pid": gone.pid, "started": 1})  # fresh, but its owner is dead
     rc, out, err = luau(world, world.session("a"))
     assert rc == 0, err  # not "locked by another flow" after 20 s
+
+
+# ------------------------------------------------------------- the game's own scripts, the play log, output files
+
+def test_luau_in_play_runs_as_a_script_of_the_game(world):
+    world.connect("s1")
+    tree = world.session("a")
+    rc, out, err = luau(world, tree, "--play")
+    assert rc == 0 and out["result"] == "return 5", err
+    rc, out, err = luau(world, tree, "--play", "--dm", "Client")
+    assert rc == 0 and out["result"] == "return 5", err
+    rc, out, err = luau(world, tree, "--play", "--plugin")
+    assert rc == 0, err
+    assert world.studio("s1")["scripts"] == [["Script", "Server"], ["LocalScript", "Client"]]  # not the --plugin one
+    rc, _, err = world.flow(tree, "luau", "-e", "SYNTAX", "--play")
+    assert rc == 1 and "doesn't compile" in err and world.studio("s1")["mode"] == "Edit"
+    rc, _, err = world.flow(tree, "luau", "-e", "error('in the game')", "--play")
+    assert rc == 1 and "in the game" in err
+
+
+def test_the_play_log_keeps_every_line_and_the_first_error_of_a_flood(world):
+    flood = [[1.0, "error", "NaN velocity: the first one"]] + [[1.0, "error", f"clamp error {i % 3}"] for i in range(1500)]
+    for slot in world.PLACES:
+        world.studio(slot, extraLog=flood)
+    rc, out, err = devtest(world, world.session("a"), "Good")
+    assert rc == 0, err
+    assert f"output log: {out['log']}" in err
+    text = open(out["log"], encoding="utf-8").read()
+    assert "game started" in text and "client hello" in text and text.count("clamp error") == 3000  # Server and Client
+    assert [c["text"] for c in out["console"]][:2] == ["boom in Gun", "NaN velocity: the first one"]
+    assert out["console"][2]["count"] == 500
+
+
+def test_luau_in_play_names_its_log(world):
+    rc, out, err = luau(world, world.session("a"), "--play")
+    assert rc == 0 and out["log"] and "game started" in open(out["log"], encoding="utf-8").read(), err
+
+
+def test_the_whole_output_goes_to_a_file_and_the_end_says_why(world):
+    rc, out, err = world.flow(world.session("a"), "test", "Good", "Bad")
+    assert rc == 1
+    path = next(l for l in err.splitlines() if l.startswith("full output: ")).split(": ", 1)[1]
+    assert err.strip().splitlines()[-1] == f"full output: {path}"
+    text = open(path, encoding="utf-8").read()
+    assert "flow test Good Bad" in text and "FAIL Bad.fails" in text and "\x1b" not in text
+    tail = out.strip().splitlines()
+    assert tail[-2] == "  FAIL Bad.fails: it broke" and tail[-3] == "why they failed:", out
+
+
+def test_a_tap_that_stops_answering_is_replaced(world):
+    for slot in world.PLACES:
+        world.studio(slot, lateTap="Client")
+    rc, out, err = luau(world, world.session("a"), "--play", "-e", "sleep 6")
+    assert rc == 0, err
+    text = open(out["log"], encoding="utf-8").read()
+    assert "the Client tap stopped answering" in text and "game started" in text

@@ -120,13 +120,16 @@ flow push                              (sessions) mirror this worktree, HEAD + u
                                        (reinstalls the stage's packages first), but only when nobody is connected or the
                                        plugin reconnects by itself; otherwise a package change refuses (`flow up s`) and a
                                        project change warns.
-flow luau <file | -e code> [--dm Edit|Server|Client] [--play] [--timeout 120] [--slot s] [--no-wait] [--json]
+flow luau <file | -e code> [--dm Edit|Server|Client] [--play] [--plugin] [--timeout 120] [--slot s] [--no-wait] [--json]
                                        (sessions) run Luau in a slot's Studio with this worktree's code and print what it
                                        returns (tables as JSON). Takes any free connected slot for this one job and gives it
                                        back; queues when none is free (--no-wait: exit 3). Pushes first unless the stage
-                                       already has this exact commit. --play starts play first and stops it after. Exit 1
-                                       the code failed, 3 no slot, Studio busy or timed out, 4 no Studio reachable,
-                                       5 stale stamp
+                                       already has this exact commit. --play starts play first and stops it after. In play
+                                       the code runs as a script of the game (a Script in ServerScriptService, a LocalScript
+                                       in the player's PlayerScripts), so `require` gives the running game's modules with
+                                       their live state; --plugin runs it as Studio's command bar does (its own fresh module
+                                       copies, plugin APIs). Edit runs as a plugin. Exit 1 the code failed, 3 no slot,
+                                       Studio busy or timed out, 4 no Studio reachable, 5 stale stamp
 flow test <target ...> [--repeat N] [--keep-play] [--timeout 300] [--no-retry] [--slot s] [--no-wait] [--json]
                                        (sessions) run DevTest specs (`Spec`, `"Spec.case name"` or `all`) in a slot's Studio
                                        with this worktree's code: takes a slot and pushes like `flow luau`, plays, runs, prints
@@ -137,7 +140,8 @@ flow test <target ...> [--repeat N] [--keep-play] [--timeout 300] [--no-retry] [
                                        reported apart and don't fail the run. Without --repeat, up to 3 failed cases run
                                        once more: one that passes then is reported FLAKY, apart from passes and failures,
                                        and doesn't fail the run (--no-retry: no second run). Everything goes to
-                                       `.git/flow/results/<job>.json`. Exit 1 a case failed (or the game didn't start), the
+                                       `.git/flow/results/<job>.json`. The last lines before the totals say why each case
+                                       failed (its first error line). Exit 1 a case failed (or the game didn't start), the
                                        others as `flow luau`
 flow shot <name> [--setup f] [--yaw deg] [--pitch deg] [--seconds N]
 flow clip <name> [--setup f] [--yaw deg] [--pitch deg] [--with Spec.case] [--seconds 10]
@@ -149,7 +153,8 @@ flow clip <name> [--setup f] [--yaw deg] [--pitch deg] [--with Spec.case] [--sec
                                        with its own probe in --setup. A clip holds its slot flow.json clip.maxMinutes (10)
                                        at most: longer is refused, and a --with target still running then fails the clip
 flow console [slot] [--errors] [--json]
-                                       errors and warnings of a slot that is in play; takes no slot
+                                       errors and warnings of a slot that is in play; takes no slot (a job's own play has
+                                       every line in its output log, below)
 flow land [--spec S ...] [--no-studio] [--cancel]
                                        (sessions) land this branch on main. First, before the queue: local main to origin/main,
                                        rebase (Blink output made again, never merged; the sourcemap made again when files came
@@ -165,24 +170,35 @@ flow land [--spec S ...] [--no-studio] [--cancel]
                                        `flow health` list "landed without Studio specs ...: owes `flow test X`" until a
                                        `flow test` of them (`all` for a landing that named none) passes at or after it
 flow health [--watch]                  DevTest `all` on main in its own worktree; remembers what is newly failing and since
-                                       which commit. --watch: after every landing, returns when something new fails
+                                       which commit. --watch: after every landing, returns when something new fails. When
+                                       main moved only in files Studio never sees (flow.json health.ignore, default
+                                       docs/** and **/*.md), the last result stands and nothing runs
 flow landings [show | hold [--except lane ...] | resume | next <lane> | cancel <lane>]
                                        the landing queue, for the coordinator: hold it (the one landing finishes), put a
                                        lane first, take one out
 flow run check <file>                  the plan against this machine: lanes per slot (maxActiveLanes, default 2 per slot),
                                        waves of `after` gates, lanes that edit the same files, accept items without a case
+                                       or doc
 flow run start <file> | list | close <run>
 flow lane start <run> <lane> | note "..." | report ok|needs_human|failed --summary "..." [--test "..."]
           | stop | block | retry | show | allow-land
 flow gate [--wait] [--land]            parallel runs (below)
+flow post "..." [--file f ...]         (lanes) queue a post for the run's coordinator: lanes never post to Discord
+flow posts [show | sent <id ...>] [--json]
+                                       (the coordinator) what lanes queued, each with its files; post them with `ctx post`,
+                                       then mark them sent
 flow board [--wait-event [--lanes]] [--json], flow why [run lane], flow report <run> [--out f]
                                        (board: each lane's last `flow lane note`, each slot's job and how long it's run,
-                                       lanes ready to start, free RAM; --lanes: slot flaps under 10 min wake nobody)
+                                       lanes ready to start, posts queued, free RAM; --wait-event wakes on a new post too;
+                                       --lanes: slot flaps under 10 min wake nobody)
 flow test --new-vs-base [Spec ...]     the cases this branch added, run on its merge base with its spec files: each must
                                        fail there, a case that passes is VACUOUS (it doesn't test the branch's code)
 flow hook stop                         Claude Code's Stop hook (JSON on stdin): a lane session that ends its turn with the
                                        lane unfinished is sent back with what is left; 3 times with nothing done and the lane
                                        is blocked as stuck. Silent for every session that isn't on a lane
+flow hook post-guard                   Claude Code's PreToolUse hook (Bash and PowerShell): refuses `ctx post` to a subagent
+                                       or in a lane's worktree, and says to queue it with `flow post`: only the coordinator
+                                       posts
 flow resume [--run r]                  after a restart of the PC, the app or a session: removes locks a crash left, brings
                                        slots back (when allowed), prints the lane's card, or where every lane is and what next
 flow allow up --said "..." [--max N] [--hours 12] [--slots s ...] | --off
@@ -254,10 +270,12 @@ A run is a set of lanes, one session and worktree each. Its file:
 }
 ```
 
-- `after`: the lane starts only when these reported ok or stopped (`"*"`: every lane that ends; `orAt` and `orQuiet` open it anyway). `landAfter`: it may code but lands after them. `specs` run again when it lands. `files`: what it edits (paths, globs), for `flow run check`. `brief`, `tasks`, `notes` are shown to its session. `keepOpen`: a lane that never ends (a main keeper). `limits`: `redTests` (4 red runs of its own specs, once per commit), `landFails` (3), `conflicts` (3, only ones present when a landing starts), `stopBlocks` (3). `stuckAfter` (45 minutes). `maxHours`: a time budget (off by default). `maxActiveLanes` (the run): lanes that may work at once.
-- `accept`: each item is `{"text", "case": "Spec.case name"}` (DevTest), `{"text", "case": "lune:<test file stem>.<test name>"}` (flow.json `tests.luneRun`) or `{"text", "human": true}`; a plain string is an item no case proves. `flow lane report ok` refuses while an item's case didn't pass since the lane's last code change (5/5 for a case the branch added), or a case the branch added wasn't run on base (`flow test --new-vs-base`) or is VACUOUS. `--unmapped`, `--vacuous-ok` and `--unchecked "<why>"` report anyway, with the reason in the run report.
+- `after`: the lane starts only when these reported ok or stopped (`"*"`: every lane that ends; `orAt` and `orQuiet` open it anyway). `landAfter`: it may code but lands after them. `specs` run again when it lands. `files`: what it edits (paths, globs), for `flow run check`. `brief`, `tasks`, `notes` are shown to its session. `keepOpen`: a lane that never ends (a main keeper). `limits`: `redTests` (4 red runs of its own specs in a row that fail the same cases after a code change each: a run on code already counted adds nothing, a change in what fails starts the count again at 1, a green run ends it), `landFails` (3), `conflicts` (3, only ones present when a landing starts), `stopBlocks` (3). `stuckAfter` (45 minutes). `maxHours`: a time budget (off by default). `maxActiveLanes` (the run): lanes that may work at once.
+- `accept`: each item is `{"text", "case": "Spec.case name"}` (DevTest), `{"text", "case": "lune:<test file stem>.<test name>"}` (flow.json `tests.luneRun`) `{"text", "doc": "docs/x/baseline.md"}` (done when the branch has the file committed) or `{"text", "human": true}`; a plain string is an item no case proves. `flow lane report ok` refuses while an item's case didn't pass since the lane's last code change (5/5 for a case the branch added), or a case the branch added wasn't run on base (`flow test --new-vs-base`) or is VACUOUS. `--unmapped`, `--vacuous-ok` and `--unchecked "<why>"` report anyway, with the reason in the run report.
 - `discord` (the run): `{"thread", "hours"}`: `flow run start` runs `ctx post --on` into that thread, `flow run close` turns it off.
 - `checks` (of the run): commands every `flow land` of its lanes runs, with the ones of `flow.json`.
+- `flow lane start` in a worktree with no commits of its own and nothing uncommitted moves it up to main first: an agent's worktree is cut from whatever base its harness had.
+- Posts: lanes never post. `flow post` queues one in `.git/flow/runs/<run>/posts/`, `flow board --wait-event` wakes the coordinator, which posts it with `ctx post` and runs `flow posts sent <id>`. `flow hook post-guard` (PreToolUse) refuses `ctx post` to subagents and lane worktrees.
 - `flow run start <file>` copies it to `.git/flow/runs/<run>/`, next to `state.json` and one journal per lane. Nothing is kept in a session: any session can be lost and another goes on with `flow resume`.
 - A lane is `planned`, `coding` (shown as `gated`, `testing` or `landing` while that command runs), `blocked` (with a reason and what it needs), `landed` or `stopped`. flow refuses any other move. `flow lane report ok` ends it (a lane lands as often as it needs before that, and a follow-up after), `flow lane retry` opens it again. `flow lane allow-land` (the coordinator) lets a lane land before its gates.
 - `flow report <run>` is the morning report: a table of lanes, one Test in Studio list (accept items for a human and each report's `--test`), what needs a person (blocked lanes, proof gaps and their reasons, weakened tests in landed ranges, specs owed), main's health, then each lane: landings, accept items with their cases, new cases on base, its decisions file and its journal.
@@ -277,6 +295,10 @@ A run is a set of lanes, one session and worktree each. Its file:
 `check` does not cover behavior, feel or VFX. Test files (flow.json `tests`: DevTest specs and Lune specs) get the `tests-weakened` check (built in, warn by default): an assertion removed, a case removed or renamed, numbers changed in an assertion. A project rule with `"on": "removed"` checks the lines a change takes out instead of the ones it adds.
 
 **Ports.** The main place syncs on `servePort` in `default.project.json`; a new slot gets main + its position in `flow.json` (or the next free port), never one another project on the machine uses. `flow ports` renumbers every slot that way again, e.g. after `servePort` changed. `flow register` keeps `servePort` if no one else uses it, otherwise moves it. `flow slot --port` refuses a port that is taken, `flow up` refuses a slot on the main place's port, and `flow status` warns about a clash.
+
+**Output files.** `luau`, `test`, `clip`, `shot`, `land`, `check`, `health`, `push`, `doctor`, `gate`, `verify`, `report`, `run`, `lane`, `board` and `resume` also write everything they print to `.git/flow/out/<time>-<cmd>-<pid>.txt` (no colors, no spinner; a land check's whole output, where the terminal shows its end) and print `full output: <path>` first and last, so a terminal or an agent's tool that keeps only the last lines loses nothing. The last 200 are kept.
+
+**Play log.** Every play a job starts (or finds on) gets an output tap in its Server and Client: a MessageOut connection that keeps every line, Studio's history before it included, until flow takes them every 2 seconds and once more before play stops. They go to `.git/flow/logs/<job>.log` (time, datamodel, kind, text; the last 100 are kept), which the job names when play starts (`output log: <path>`) and at its end, also in `--json` as `log`. The console flow test shows comes from it: errors and warnings in the order they first came, so the one error that starts a flood of another is never lost.
 
 **Output.** Colored results, a braille spinner with a description for every slow step (installs, Blink, type check, waiting for Rojo or Studio, syncing a push), and plain text when piped. `NO_COLOR=1` turns colors off, `FLOW_NO_SPINNER=1` the spinner, `FLOW_FORCE_COLOR=1` / `FLOW_FORCE_SPINNER=1` force them on. Colors and labels live in `flowui.py`.
 

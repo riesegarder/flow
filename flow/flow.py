@@ -46,7 +46,7 @@ from flowui import busy
 
 print = flowui.say  # colored output, plain when piped
 
-VERSION = "1.6.2"
+VERSION = "1.7.0"
 WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: no subprocess ever pops up a console window
 
@@ -384,6 +384,8 @@ PROJECT_DEFAULTS = {
     "tests": {"devtest": ["**/DevTest/Specs/*.luau"], "lune": ["tests/**/*.spec.luau"], "luneRun": "lune run test"},
     "clip": {"maxMinutes": 10},  # one `flow clip` holds its slot this long at most
     "land": {"checks": []},
+    # files that never reach Studio: when main moved only in these, `flow health` keeps its last result
+    "health": {"ignore": ["docs/**", "**/*.md"]},
     "rules": [],
     "checks": [],
     "commands": {},
@@ -3307,6 +3309,210 @@ def start_play(mcp, sid, slot, job):
         write_json(PLAY, rec)
     set_play(mcp, sid, True)
     mcp.luau(sid, f'workspace:SetAttribute("{PLAY_MARK}", "{job}")', "Server", read_only=True)  # safe to repeat
+    open_play_log(mcp, sid, job)
+
+
+# ---------------- the play log: every output line of play, in a file
+# A tap in each datamodel, a script of the game (a Script on the server, a LocalScript on the client: a bindable a
+# plugin made on the client never answers a later call), keeps every line, the history before it included, until flow
+# takes them through its BindableFunction. flow takes them every few seconds while a job runs and once more before
+# play stops, so a flood of one error never hides the first one.
+
+LOG_TAP = """local T = game:GetService("TestService")
+local B = Instance.new("BindableFunction")
+B.Name = "FlowLog"
+B.Archivable = false
+local H, L = game:GetService("HttpService"), game:GetService("LogService")
+local buf, head, tail, n, dropped = {}, 1, 1, 0, 0
+local kinds = { [Enum.MessageType.MessageOutput] = "out", [Enum.MessageType.MessageInfo] = "info",
+	[Enum.MessageType.MessageWarning] = "warn", [Enum.MessageType.MessageError] = "error" }
+local function add(text, kind, t)
+	if tail - head >= %(keep)d then
+		dropped += 1
+		return
+	end
+	text = tostring(text)
+	if not utf8.len(text) then
+		text = string.gsub(text, "[\\128-\\255]", "?")
+	end
+	if #text > 20000 then
+		text = string.sub(text, 1, utf8.offset(text, 0, 20001) - 1) .. " ... (cut by flow)"
+	end
+	n += 1
+	buf[tail] = { n, t, kinds[kind] or "out", text }
+	tail += 1
+end
+for _, e in L:GetLogHistory() do
+	add(e.message, e.messageType, e.timestamp)
+end
+L.MessageOut:Connect(function(text, kind)
+	add(text, kind, DateTime.now().UnixTimestampMillis / 1000)
+end)
+B.OnInvoke = function(limit, ack)
+	while head < tail and buf[head][1] <= ack do
+		buf[head] = nil
+		head += 1
+	end
+	local out, size, i = {}, 0, head
+	while i < tail and size < limit do
+		size += #buf[i][4] + 40
+		table.insert(out, buf[i])
+		i += 1
+	end
+	local d = dropped
+	dropped = 0
+	return H:JSONEncode({ lines = out, dropped = d, more = i < tail })
+end
+B.Parent = T
+"""
+# Lines stay in the tap until a later take acknowledges them (ack: the last line number flow wrote), so a lost answer
+# loses nothing. The call runs in its own thread: called straight from the MCP's code, a client tap never answers.
+LOG_TAKE = ('local T = game:GetService("TestService") local B = T:FindFirstChild("FlowLog") '
+            'if not B then return "<<flowlog|" .. (if T:FindFirstChild("FlowLogTapping") then \'{"lines":[],"waiting":true}\' '
+            'else "none") .. "|flowlog>>" end '
+            'local got task.spawn(function() local ok, r = pcall(B.Invoke, B, %d, %d) '
+            'got = if ok then r else game:GetService("HttpService"):JSONEncode({ lines = {}, error = tostring(r) }) end) '
+            'local t0 = os.clock() while got == nil and os.clock() - t0 < 3 do task.wait(0.05) end '
+            'return "<<flowlog|" .. (got or \'{"lines":[],"late":true}\') .. "|flowlog>>"')
+
+
+def log_tap(dm):
+    """Luau that puts the output tap into the running game, once. On the client it goes into ReplicatedFirst: a
+    LocalScript put into PlayerScripts that early can be gone a moment later, and its bindable never answers."""
+    kind, parent = game_parent(dm)
+    if dm == "Client":
+        parent = 'game:GetService("ReplicatedFirst")'
+    return ('local T = game:GetService("TestService") '
+            'if T:FindFirstChild("FlowLogTapping") then return "<<flowlog|tap|flowlog>>" end '
+            f'local P = {parent} '
+            f'if not P{" or not game:IsLoaded()" if dm == "Client" else ""} then error("no output tap yet: the game has not loaded") end '
+            'local M = Instance.new("StringValue") M.Name = "FlowLogTapping" M.Archivable = false M.Parent = T '
+            f'local S = Instance.new("{kind}") S.Name = "FlowLogTap" S.Archivable = false '
+            f'S.Source = {luau_literal(LOG_TAP % {"keep": LOG_KEEP})} S.Parent = P '
+            'return "<<flowlog|tap|flowlog>>"')
+LOG_RESET = ('local T = game:GetService("TestService") for _, x in {T:FindFirstChild("FlowLog"), '
+             'T:FindFirstChild("FlowLogTapping"), game:GetService("ServerScriptService"):FindFirstChild("FlowLogTap"), '
+             'game:GetService("ReplicatedFirst"):FindFirstChild("FlowLogTap")} do x:Destroy() end return "reset"')
+LOG_KEEP = 50000  # lines a tap keeps for flow; more are counted as dropped
+LOG_BYTES = 12000  # text per answer: JSON may grow it six times, and Studio cuts an answer at 100000 characters
+LOG_EVERY = 2  # seconds between takes while a job runs
+LOGS_KEPT = 100
+PLAYLOG = None
+
+
+class PlayLog:
+    def __init__(self, job):
+        self.path = HERE / "logs" / f"{job}.log"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.touch()
+        self.at, self.lines, self.tapped, self.ended, self.acked = 0, 0, set(), False, {}
+        self.since, self.warned, self.late = {}, set(), {}
+        self.problems = {}  # (dm, kind, text): [count, order], errors and warnings outside [DevTest]
+        for old in sorted(self.path.parent.glob("*.log"), key=lambda f: f.stat().st_mtime)[:-LOGS_KEPT]:
+            old.unlink(missing_ok=True)
+
+    def write(self, text):
+        with open(self.path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+
+    def tap(self, mcp, sid, dm):
+        try:
+            if "<<flowlog|tap" in mcp.luau(sid, log_tap(dm), dm, read_only=True):
+                self.tapped.add(dm)
+        except StudioError as e:
+            studio_log(f"no output tap in {dm} yet: {e}")
+
+    def take(self, mcp, sid, force=False):
+        if self.ended or (not force and time.time() - self.at < LOG_EVERY):
+            return
+        self.at = time.time()
+        for dm in ("Server", "Client"):
+            if dm not in self.tapped:
+                self.tap(mcp, sid, dm)
+            if dm not in self.tapped:
+                continue
+            for _ in range(50):  # a flood: up to 600 kB at a time, the rest next time
+                try:
+                    got = mcp.luau(sid, LOG_TAKE % (LOG_BYTES, self.acked.get(dm, 0)), dm, read_only=True)
+                    m = re.search(r"<<flowlog\|(.*)\|flowlog>>", got, re.S)
+                    data = json.loads(m.group(1)) if m and m.group(1) != "none" else None
+                except (StudioError, ValueError) as e:
+                    self.write(f"-- flow couldn't read the {dm} output now: {e}\n")
+                    break
+                if data is None:
+                    self.tapped.discard(dm)  # play ended
+                    self.acked[dm] = 0
+                    break
+                if data.get("waiting"):
+                    since = self.since.setdefault(dm, time.time())
+                    if time.time() - since > 15 and dm not in self.warned:
+                        self.warned.add(dm)
+                        self.write(f"-- the {dm} tap hasn't started in {time.time() - since:.0f} s: its script failed "
+                                   f"(see Studio's output), this log has no {dm} lines\n")
+                    break
+                if data.get("error"):
+                    self.write(f"-- the {dm} tap failed: {data['error']}\n")
+                    break
+                if data.get("late"):
+                    self.late[dm] = self.late.get(dm, 0) + 1
+                    if self.late[dm] < 2:
+                        break
+                    self.write(f"-- the {dm} tap stopped answering: a new one takes over (lines since the last take "
+                               "may be missing, or come twice)\n")
+                    try:
+                        mcp.luau(sid, LOG_RESET, dm, read_only=True)
+                    except StudioError as e:
+                        self.write(f"-- flow couldn't replace the {dm} tap: {e}\n")
+                    self.tapped.discard(dm)
+                    self.acked[dm], self.late[dm] = 0, 0
+                    break
+                self.late[dm] = 0
+                self.add(dm, data)
+                if not data.get("more"):
+                    break
+
+    def add(self, dm, data):
+        out = []
+        for seq, t, kind, text in data.get("lines") or []:
+            if seq <= self.acked.get(dm, 0):
+                continue  # sent again: a take's answer was lost
+            self.acked[dm] = seq
+            self.lines += 1
+            stamp = time.strftime("%H:%M:%S", time.localtime(t)) + f".{int(t * 1000) % 1000:03d}"
+            out.append(f"{stamp} {dm:<6} {kind:<5} " + text.replace("\n", "\n" + " " * 26) + "\n")
+            if kind in ("warn", "error") and not text.startswith("[DevTest]"):
+                p = self.problems.setdefault((dm, "warning" if kind == "warn" else "error", text), [0, self.lines])
+                p[0] += 1
+        if data.get("dropped"):
+            out.append(f"-- {data['dropped']} {dm} line(s) dropped: flow didn't take them in time\n")
+        self.write("".join(out))
+
+    def console(self):
+        """Errors and warnings in the order they first came, each once with its count."""
+        return [{"dm": dm, "kind": kind, "text": text if len(text) <= 400 else text[:400] + " ...", "count": c}
+                for (dm, kind, text), (c, _) in sorted(self.problems.items(), key=lambda x: x[1][1])]
+
+
+def open_play_log(mcp, sid, job):
+    """Start the play log of this job: play flow started, or play a job finds on."""
+    global PLAYLOG
+    if PLAYLOG is None:
+        PLAYLOG = PlayLog(job)
+        LAST["log"] = str(PLAYLOG.path)
+        print(f"output log: {PLAYLOG.path} (every line of play's output, Server and Client)")
+    PLAYLOG.take(mcp, sid, force=True)
+
+
+def take_log(mcp, sid, force=False):
+    if PLAYLOG is not None:
+        PLAYLOG.take(mcp, sid, force)
+
+
+def end_play_log():
+    global PLAYLOG
+    if PLAYLOG is not None:
+        print(f"output log: {PLAYLOG.path} ({PLAYLOG.lines} line(s))")
+        PLAYLOG = None
 
 
 def forget_play(slot):
@@ -3318,6 +3524,9 @@ def forget_play(slot):
 
 def stop_play(mcp, sid, slot):
     if mcp.mode(sid)[0] != "Edit":
+        take_log(mcp, sid, force=True)
+        if PLAYLOG is not None:
+            PLAYLOG.ended = True
         set_play(mcp, sid, False)
     forget_play(slot)
 
@@ -3354,7 +3563,7 @@ RUN_HEAD = ('local T, N = game:GetService("TestService"), "%(name)s" '
             'if T:FindFirstChild(N) then return "flowjob started" end '
             'local V = Instance.new("StringValue") V.Name = N V.Archivable = false V.Parent = T '
             'task.spawn(function() local R = table.pack(pcall(function() ')
-RUN_TAIL = '''
+RUN_DONE = '''
 end))
 local H, out = game:GetService("HttpService"), {}
 for i = 2, R.n do
@@ -3367,8 +3576,8 @@ local text = table.concat(out, "\\t")
 V.Value = if #text > 80000 then string.sub(text, 1, utf8.offset(text, 0, 80001) - 1) .. `\\n... cut by flow: {#text} bytes` else text
 V:SetAttribute("ok", R[1])
 V:SetAttribute("done", true)
-end)
-return "flowjob started"'''
+end)'''
+RUN_TAIL = RUN_DONE + '\nreturn "flowjob started"'
 RUN_READ = ('local V = game:GetService("TestService"):FindFirstChild("%(name)s") if not V then return "<<flowjob|none|" end '
             'return "<<flowjob|" .. (if not V:GetAttribute("done") then "run" elseif V:GetAttribute("ok") then "ok" '
             'else "err") .. "|" .. V.Value .. "|flowjob>>"')
@@ -3386,9 +3595,56 @@ def parse_error(code):
     return msg
 
 
-def run_luau(mcp, sid, code, dm="Edit", timeout=120):
-    """Run code in a datamodel and return what it returned, as text. Raises LuauError when the code fails."""
+def luau_literal(text):
+    """A Luau string literal of any text."""
+    out = []
+    for ch in text:
+        if ch in '"\\':
+            out.append("\\" + ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append(f"\\{ord(ch):03d}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def game_parent(dm):
+    """(class, Luau for the parent) of a script of the running game in this datamodel."""
+    if dm == "Server":
+        return "Script", 'game:GetService("ServerScriptService")'
+    return "LocalScript", 'game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerScripts")'
+
+
+def game_start(name, code, dm):
+    """The code as a script of the running game (a Script on the server, a LocalScript in the player's
+    PlayerScripts): `require` gives the game's own modules, with their live state. Code run straight from the MCP
+    runs as a plugin and gets fresh copies of every module."""
+    source = (f'local V = game:GetService("TestService"):WaitForChild("{name}") '
+              "task.spawn(function() local R = table.pack(pcall(function() " + code + RUN_DONE)
+    kind, parent = game_parent(dm)
+    return (f'local T, N = game:GetService("TestService"), "{name}" '
+            'if T:FindFirstChild(N) then return "flowjob started" end '
+            f'local P = {parent} '
+            'if not P then error("no place for the game script yet: the player has not loaded") end '
+            'local V = Instance.new("StringValue") V.Name = N V.Archivable = false V.Parent = T '
+            f'local S = Instance.new("{kind}") S.Name = N S.Archivable = false S.Source = {luau_literal(source)} '
+            'S.Parent = P return "flowjob started"')
+
+
+def run_luau(mcp, sid, code, dm="Edit", timeout=120, game=False):
+    """Run code in a datamodel and return what it returned, as text. Raises LuauError when the code fails. game: as a
+    script of the running game (play only), with the game's live modules."""
     name = {"name": f"FlowJob_{os.urandom(6).hex()}"}
+    if game:
+        try:  # a script that doesn't compile would only say so in the output: ask Studio first
+            mcp.luau(sid, "if false then local function _()\n" + code + '\nend end return "flowcompiles"', dm,
+                     read_only=True)
+        except StudioError as e:
+            if "failed to parse command code" in str(e).lower():
+                raise LuauError(parse_error(code))
+            raise
 
     def look():
         out = mcp.luau(sid, RUN_READ % name, dm, read_only=True)
@@ -3399,7 +3655,7 @@ def run_luau(mcp, sid, code, dm="Edit", timeout=120):
 
     for attempt in (1, 2):
         try:
-            out = mcp.luau(sid, RUN_HEAD % name + code + RUN_TAIL, dm)
+            out = mcp.luau(sid, game_start(name["name"], code, dm) if game else RUN_HEAD % name + code + RUN_TAIL, dm)
             if "flowjob started" not in out:  # it didn't compile
                 raise LuauError(out.strip()[:2000])
             break
@@ -3421,6 +3677,7 @@ def run_luau(mcp, sid, code, dm="Edit", timeout=120):
                 raise LuauError("the code's thread is gone: play ended or the place closed while it ran")
             if found != "run":
                 break
+            take_log(mcp, sid)
         except StudioError as e:
             if e.kind == "refused" or time.time() > quiet:
                 raise
@@ -3428,7 +3685,9 @@ def run_luau(mcp, sid, code, dm="Edit", timeout=120):
             raise StudioError(f"the code still runs after {timeout:g}s (it goes on in Studio)", "busy")
         time.sleep(pause)
         pause = min(pause * 1.5, 1)
-    clean = f'local V = game:GetService("TestService"):FindFirstChild("{name["name"]}") if V then V:Destroy() end'
+    clean = (f'for _, x in {{game:GetService("TestService"), game:GetService("ServerScriptService"), '
+             f'game:GetService("Players").LocalPlayer and game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerScripts")}} do '
+             f'local V = x:FindFirstChild("{name["name"]}") if V then V:Destroy() end end')
     try:
         mcp.luau(sid, clean, dm, read_only=True)  # safe to repeat
     except StudioError as e:
@@ -3483,6 +3742,8 @@ def job_studio(what, a, fresh=False, src=None, first=False):
                 LAST["waited"] = round(waited)
                 print(f"{slot}: started after {waited:.0f}s waiting" + (
                     f" ({len(missed)} slot(s) didn't answer first: {', '.join(missed)})" if missed else " for a free slot"))
+            if in_play:
+                open_play_log(mcp, sid, job)
             try:
                 yield mcp, sid, slot, job, in_play, value
             except StudioError as e:
@@ -3490,6 +3751,12 @@ def job_studio(what, a, fresh=False, src=None, first=False):
                 die(f"{slot}: {e}", EXIT[e.kind])
             return
         finally:
+            if PLAYLOG is not None:
+                try:
+                    take_log(mcp, sid, force=True)  # play kept on: what came since the last take
+                except (StudioError, OSError) as e:
+                    studio_log(f"the play log's last take: {e}")
+                end_play_log()
             mcp.__exit__()
             finish(slot, job)
 
@@ -3561,7 +3828,7 @@ def cmd_luau(a):
         try:
             if started:
                 start_play(mcp, sid, slot, job)
-            result = run_luau(mcp, sid, code, dm, a.timeout)
+            result = run_luau(mcp, sid, code, dm, a.timeout, game=dm != "Edit" and not a.plugin)
         except LuauError as e:
             error = str(e)
         finally:
@@ -3569,7 +3836,7 @@ def cmd_luau(a):
                 stop_play(mcp, sid, slot)
     if a.json:
         sys.stdout.write(json.dumps({"ok": error is None, "result": result, "error": error, "slot": slot, "dm": dm,
-                                     "job": job, "seconds": round(time.time() - start, 1)}) + "\n")
+                                     "job": job, "seconds": round(time.time() - start, 1), "log": LAST.get("log")}) + "\n")
     elif error is None:
         flowui.builtins.print(result)
     if error is not None:
@@ -3632,6 +3899,7 @@ def devtest_run(mcp, sid, target, stamp, timeout, deadline=None):
         while True:
             try:
                 _, done, progress = devtest_state(mcp, sid, nonce)
+                take_log(mcp, sid)
                 quiet = time.time() + 30
                 if done:
                     return json.loads(attribute_text(mcp, sid, "DevTestResult"))
@@ -3698,8 +3966,12 @@ return "<<console|" .. game:GetService("HttpService"):JSONEncode({ n = n, lines 
 
 
 def console(mcp, sid, since=0):
-    """Errors and warnings of the Server and Client output outside [DevTest], each text once with its count. A
+    """Errors and warnings of the Server and Client output outside [DevTest], each text once with its count, in the
+    order they first came. From the play log when the job has one (every line), else from Studio's log history. A
     console that can't be read is said, never an empty list."""
+    if PLAYLOG is not None:
+        take_log(mcp, sid, force=True)
+        return PLAYLOG.console()
     out, seen = [], {}
     for dm in ("Server", "Client"):
         try:
@@ -3721,11 +3993,11 @@ def console(mcp, sid, since=0):
 
 def show_console(lines, limit=20):
     if lines:
-        print(f"console outside [DevTest]: {len(lines)} different line(s)")
+        print(f"console outside [DevTest]: {len(lines)} different line(s), first ones first")
     for e in lines[:limit]:
         print(f"  {e['dm']} {e['kind']}{' x' + str(e['count']) if e['count'] > 1 else ''}: {e['text']}")
     if len(lines) > limit:
-        print(f"  and {len(lines) - limit} more in the results file")
+        print(f"  and {len(lines) - limit} more in the results file" + (f" and the output log {PLAYLOG.path}" if PLAYLOG else ""))
 
 
 def save_results(job, data):
@@ -3743,6 +4015,7 @@ def devtest_ready(mcp, sid, stamp):
     with busy("Waiting for DevTest"):
         while True:
             ready, _, progress = devtest_state(mcp, sid, "none")
+            take_log(mcp, sid)
             if ready or time.time() > end:
                 break
             time.sleep(1)
@@ -3784,13 +4057,14 @@ def run_tests(a, what, src=None, first=False):
     note_cases(bound, got["cases"], src or toplevel())
     if got["ok"]:
         pay_owed(src or toplevel(), a.targets)
-    LAST["note"] = f"{got['passed']} passed, {len(got['failed'])} failed" + (f": {', '.join(sorted(got['failed'])[:3])}" if got["failed"] else "")
+    LAST["note"] = f"{got['passed']} passed, {len(got['failed'])} failed" + (
+        ": " + ", ".join(f"{n} ({reason(got['failed'][n], 100)})" for n in sorted(got["failed"])[:3]) if got["failed"] else "")
     if bound and not first:
         own = run_spec(bound[0])["lanes"][bound[1]].get("specs", [])
-        red = [n for n in got["failed"] if n.split(".", 1)[0] in {x.split(".", 1)[0] for x in own}]
+        red = sorted(n for n in got["failed"] if n.split(".", 1)[0] in {x.split(".", 1)[0] for x in own})
         ran = any(t.split(".", 1)[0] in {x.split(".", 1)[0] for x in own} or t == "all" for t in a.targets)
         if red or (ran and got["ok"]):
-            counted(*bound, "redTests", add=bool(red), at=head(src or toplevel()))
+            count_red(*bound, code_id(src or toplevel()), red)
     return got
 
 
@@ -3851,6 +4125,7 @@ def run_targets(a, what, src, first):
         try:
             if not in_play:
                 start_play(mcp, sid, slot, job)
+            data["log"] = str(PLAYLOG.path) if PLAYLOG else None
             devtest_ready(mcp, sid, stamp)
             try:
                 done = set()  # targets that failed the same way twice in a row: more repeats show nothing new
@@ -3902,6 +4177,16 @@ def run_targets(a, what, src, first):
             "seconds": round(time.time() - start, 1), "file": str(path), "kept": a.keep_play and not in_play}
 
 
+def reason(t, width=200):
+    """Why a case failed, in one line: the first line of its first error (the assertion's message and place)."""
+    for e in t.get("errors") or []:
+        for line in str(e).splitlines():
+            if line.strip() and not line.strip().startswith("stack traceback"):
+                line = re.sub(r"^\S*DevTest\.Specs\.", "", line.strip())  # the spec's own name says enough
+                return line if len(line) <= width else line[:width - 3] + "..."
+    return "no message"
+
+
 def show_tests(a, got):
     def cases(word, some):
         for name, t in some.items():
@@ -3921,6 +4206,10 @@ def show_tests(a, got):
         print("slowest: " + ", ".join(f"{n} {tally[n]['seconds']:.1f}s" for n in slow))
     if got["leave"]:
         print(f"passed three times in a row, ready to leave the quarantine: {', '.join(got['leave'])}")
+    if got["failed"]:  # last, by the totals: a reader that sees only the end still sees why
+        print("why they failed:")
+        for name, t in got["failed"].items():
+            print(f"  FAIL {name}" + (f" ({t['passes']}/{t['runs']})" if a.repeat > 1 else "") + f": {reason(t)}")
     print(f"{'PASS' if got['ok'] else 'FAILED'}: {got['passed']} case(s) passed, {len(got['failed'])} failed"
           + (f", {len(got['flaky'])} flaky" if got.get("flaky") else "")
           + (f", {len(got['quarantined'])} quarantined" if got["quarantined"] else "")
@@ -4033,7 +4322,10 @@ def cmd_clip(a):
             if a.with_:
                 result = devtest_run(mcp, sid, a.with_, stamp, a.timeout or project()["devtest"]["timeout"], end)
             if a.seconds or not a.with_:
-                time.sleep(max(0, min(a.seconds or 10, end - time.time())))
+                until = time.time() + max(0, min(a.seconds or 10, end - time.time()))
+                while time.time() < until:
+                    take_log(mcp, sid)
+                    time.sleep(min(1, max(0, until - time.time())))
         finally:
             text = "\n".join(c.get("text", "") for c in mcp.call("video_capture", {**video, "is_start": False}, 120))
     made = video_file(text)
@@ -4264,6 +4556,45 @@ def which_lane(args, need=True):
     return bound
 
 
+def code_id(tree):
+    """What code a worktree has: its commit, or with uncommitted edits the tree they make."""
+    tree = Path(tree)
+    if not changed_files_of(tree):
+        return head(tree)
+    with tempfile.TemporaryDirectory() as d:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(d) / "index")}
+        for cmd in (["git", "read-tree", "HEAD"], ["git", "add", "-A"], ["git", "write-tree"]):
+            p = subprocess.run(cmd, cwd=tree, env=env, capture_output=True, text=True, creationflags=NO_WINDOW)
+            if p.returncode != 0:
+                return head(tree)
+        return "tree:" + p.stdout.strip()
+
+
+def count_red(name, lane, code, red):
+    """A run of the lane's own specs. Red runs count toward redTests only while they show no progress: the same
+    cases fail after each change of the code. A run on code already counted (another slot, a repeat) adds nothing,
+    and a change of what fails (fewer, others) starts the count again at 1: that is iterating, not being stuck. A
+    green run ends it."""
+    spec = run_spec(name)
+    limit = {**LIMITS, **spec.get("limits", {}), **spec["lanes"][lane].get("limits", {})}["redTests"]
+    with lane_edit(name, lane) as e:
+        counts, last = e.setdefault("counts", {}), e.get("redLast") or {}
+        if not red:
+            counts["redTests"], e["redLast"] = 0, None
+            return
+        if last.get("code") == code:
+            return
+        n = counts["redTests"] = counts.get("redTests", 0) + 1 if last.get("failed") == red else 1
+        e["redLast"] = {"code": code, "failed": red}
+        state = e["state"]
+    if n >= limit and state == "coding":
+        cases = ", ".join(red[:4]) + (f" and {len(red) - 4} more" if len(red) > 4 else "")
+        need = f"its own specs failed the same way {n} times in a row, with a code change before each: {cases}"
+        set_state(name, lane, "blocked", LIMIT_REASON["redTests"], need)
+        print(f"{lane} is now blocked ({need}): write what you know with `flow lane note`, and wait for the coordinator "
+              "(`flow lane retry`)")
+
+
 def counted(name, lane, what, add=True, at=None):
     """Count a failed attempt (add=False: one that worked starts over). Past its limit the lane is blocked. at: the
     commit it failed on; failing again on the same commit (another slot, a repeat) counts once."""
@@ -4333,10 +4664,11 @@ def accept_items(c):
             out.append({"text": item})
         elif isinstance(item, dict) and str(item.get("text") or "").strip():
             out.append({"text": str(item["text"]), **({"case": str(item["case"])} if item.get("case") else {}),
-                        **({"human": True} if item.get("human") else {})})
+                        **({"human": True} if item.get("human") else {}),
+                        **({"doc": str(item["doc"])} if item.get("doc") else {})})
         else:
             die(f"an accept item is a string or {{\"text\": ..., \"case\": \"Spec.case\"}} / {{\"text\": ..., \"human\": "
-                f"true}}: {item!r}")
+                f"true}} / {{\"text\": ..., \"doc\": \"path\"}}: {item!r}")
     return out
 
 
@@ -4454,6 +4786,8 @@ def plan_check(spec, name):
         for it in items:
             if it.get("human"):
                 human.append(f"{l}: {it['text']}")
+            elif it.get("doc"):
+                mapped += 1
             elif it.get("case"):
                 mapped += 1
                 kind = "lune" if is_lune_case(it["case"]) else "devtest"
@@ -4470,7 +4804,7 @@ def plan_check(spec, name):
                 out.append(("info", f"{l}: spec {s} doesn't exist yet (new?)"))
     total = mapped + len(unmapped) + len(human)
     if total:
-        out.append(("info", f"accept: {total} item(s), {mapped} mapped to a case, {len(human)} for a human"
+        out.append(("info", f"accept: {total} item(s), {mapped} mapped to a case or a doc, {len(human)} for a human"
                             + (f", {len(unmapped)} not mapped" if unmapped else "")))
     for u in unmapped:
         out.append(("warn", f"not mapped to a case (`report ok` will refuse it): {u}"))
@@ -4604,6 +4938,7 @@ def cmd_lane(a):
                 if ids not in e["sessions"]:
                     e["sessions"].append(ids)
         journal(name, lane, event="session", tree=str(tree), branch=branch, session=session_ids())
+        catch_up(tree)
         if needs_setup(tree) and not served_by_a_slot(tree):
             ok, msg = worktree_setup(tree)  # a new worktree: every check would fail on that, not on the code
             print(msg if ok else f"WARNING: setup failed: {msg}")
@@ -4682,8 +5017,28 @@ def cmd_lane(a):
     elif a.action == "retry":
         if e["state"] not in ("blocked", "stopped", "landed"):
             die(f"{lane} is {e['state']}: nothing to retry", 2)
-        set_state(name, lane, "coding", f"retry: {a.reason or ''}".strip(), counts={})
+        set_state(name, lane, "coding", f"retry: {a.reason or ''}".strip(), counts={}, redLast=None)
         print(f"{lane} goes on")
+
+
+def catch_up(tree):
+    """A lane's worktree with no commits of its own and nothing uncommitted moves up to main: an agent's worktree is
+    cut from whatever base its harness had, often an older main."""
+    if git_out(["remote"], tree):
+        run(["git", "fetch", "--quiet", "origin", "main"], cwd=tree)
+    target = "main"
+    if git_out(["rev-parse", "--verify", "--quiet", "origin/main"], tree) and count(tree, "main..origin/main") \
+            and not count(tree, "origin/main..main"):
+        target = "origin/main"  # local main is only behind: origin has the newest
+    behind = count(tree, f"HEAD..{target}")
+    if not behind or count(tree, f"{target}..HEAD") or changed_files_of(tree):
+        return
+    old = head(tree)
+    if run(["git", "merge", "--ff-only", "--quiet", target], cwd=tree).returncode != 0:
+        print(f"WARNING: the worktree is {behind} commit(s) behind {target} and couldn't move up: `git merge --ff-only {target}`")
+        return
+    print(f"moved up to {target}: {old[:7]} -> {head(tree)[:7]} (the worktree was cut {behind} commit(s) behind it, "
+          "with no commits of its own)")
 
 
 def changed_files_of(tree):
@@ -4710,7 +5065,7 @@ def line_text(l):
     if l.get("event") == "report":
         return f"{head} report {l['status']}: {l['summary']}"
     if l.get("event") == "session":
-        return f"{head} session in {Path(l['tree']).name} ({l['branch']})"
+        return f"{head} started in {Path(l['tree']).name} ({l['branch']})"
     if l.get("event") == "landed":
         return f"{head} landed {l['from'][:7]}..{l['to'][:7]}" + (" (follow-up)" if l.get("followup") else "")
     if l.get("event") == "rebased":
@@ -4723,7 +5078,7 @@ def line_text(l):
 
 def next_step(name, lane, e, spec):
     if e["state"] == "planned":
-        return f"not started: a session runs `flow lane start {name} {lane}` in its own worktree"
+        return f"not started: its agent runs `flow lane start {name} {lane}` in the lane's own worktree"
     if e["state"] == "blocked":
         return f"blocked ({e.get('reason')}): {e.get('need') or ''}. `flow lane retry {name} {lane} --reason ...` when solved"
     if e["state"] == "stopped":
@@ -4754,7 +5109,7 @@ def next_step(name, lane, e, spec):
 
 
 def lane_card(name, lane):
-    """Everything a session needs to start or go on with a lane."""
+    """Everything a lane's agent needs to start or go on with it."""
     spec, st = run_spec(name), run_state(name)
     c, e = spec["lanes"][lane], lane_entry(st, lane)
     print(f"{name} / {lane}: {lane_now(e)}" + (f" ({e.get('reason')}: {e.get('need')})" if e.get("reason") else "")
@@ -4767,6 +5122,7 @@ def lane_card(name, lane):
     for it in accept_items(c):
         runs = (e.get("cases") or {}).get(it.get("case") or "", [])
         print(f"  accept: {it['text']}" + (" [for a human: Test in Studio]" if it.get("human") else
+                                          f" [doc {it['doc']}]" if it.get("doc") else
                                           f" [{it['case']}" + (f", last {runs[-1]['passes']}/{runs[-1]['runs']}" if runs else ", not run")
                                           + "]" if it.get("case") else " [no case maps it: `report ok` asks why]"))
     tree = e.get("tree")
@@ -4777,8 +5133,6 @@ def lane_card(name, lane):
             dirty = changed_files_of(tree)
             print(f"  {count(tree, 'main..HEAD')} commit(s) not on main, {len(dirty)} uncommitted file(s)"
                   + (": " + ", ".join(dirty[:8]) if dirty else ""))
-    if (e.get("session") or {}).get("app"):
-        print(f"  session: {e['session']['app']}")
     if e.get("report"):
         print(f"  report: {e['report']['status']}: {e['report']['summary']}")
     lines = journal_lines(name, lane)
@@ -4789,6 +5143,7 @@ def lane_card(name, lane):
     if lane_now(e) not in ("landed", "stopped"):
         print("  heartbeat: `flow lane note \"doing X, Y left\"` at each step of long work (clips, test runs): "
               "`flow board` shows the last one, so nobody reads your log")
+        print("  Discord: never post yourself. `flow post \"...\" --file clip.mp4` queues a post; the coordinator posts it")
     print(f"  next: {next_step(name, lane, e, spec)}")
 
 
@@ -4921,7 +5276,7 @@ def board(name):
             "landing": [who(e["tree"]) + (" landing now" if e.get("turn") else "") for e in landing],
             "landingHold": landing_hold(), "health": health, "host": host_memory(),
             "notice": load_json(NOTICE, None), "quarantine": sorted(quarantine(main_checkout())),
-            "owed": load_json(OWED, []),
+            "owed": load_json(OWED, []), "posts": queued_posts(name), "newestPost": newest_post(name),
             "grant": {k: grant()[k] for k in ("max", "until", "said")} if grant() else None}
 
 
@@ -4984,7 +5339,8 @@ def show_board(b):
     print(f"run {b['run']}: {len(working)} lane(s) working, {len(gated)} waiting at gates, "
           f"{sum(l['state'] in ('landed', 'stopped') for l in b['lanes'])} done")
     if ready:
-        print(f"  ready to start (gate open, no session yet): {', '.join(ready)}: start a session for each")
+        print(f"  ready to start (gate open, not started): {', '.join(ready)}: start an agent for each, in its own "
+              "worktree")
     for l in b["lanes"]:
         print(f"  {l['lane']}: {l['state']}" + (f" ({l['doing']})" if l["doing"] else "")
               + (f" {l['reason']}: {l['need']}" if l["reason"] else "")
@@ -5001,6 +5357,9 @@ def show_board(b):
                                            if x.get("aloneSince") else ""))
               + (f", SICK: {x['sick']}" if x["sick"] else "") + (f", {x['heldBy']}" if x["heldBy"] else "")
               + (f": {x['job']}" if x["job"] else "") + (f", started {ago(x['jobSince'])}" if x.get("jobSince") else ""))
+    if b.get("posts"):
+        print(f"  posts: {len(b['posts'])} queued by lanes for Discord ({', '.join(dict.fromkeys(x['lane'] for x in b['posts']))}): "
+              "`flow posts`")
     if b["queue"]:
         print(f"  queue: {', '.join(b['queue'])}")
     if b["landing"]:
@@ -5059,6 +5418,7 @@ def board_marks(b, lanes_only=False):
         long_sick = x["sick"] and time.time() - (x.get("sickSince") or 0) > SLOT_EVENT_AFTER * 60
         marks[f"slot {x['slot']}"] = "sick: " + x["sick"] if x["sick"] and (long_sick or not lanes_only) else "ok"
     marks["health"] = ", ".join(b["health"]["failed"]) if b["health"] else ""
+    marks["post"] = b.get("newestPost") or ""
     marks["notice"] = b["notice"]["msg"] if b["notice"] else ""
     return marks
 
@@ -5080,8 +5440,8 @@ def cmd_board(a):
                        and not (k.startswith("slot") and marks[k] == "ok")]
             if new or time.time() > end:
                 write_kept(path, marks)
-                print("event: " + "; ".join(f"{k} {marks[k]}".strip() for k in new) if new else
-                      f"no event in {a.timeout:g} min")
+                print("event: " + "; ".join(("new post from a lane: `flow posts`" if k == "post" else f"{k} {marks[k]}").strip()
+                                            for k in new) if new else f"no event in {a.timeout:g} min")
                 break
             time.sleep(5)
             b = board(name)
@@ -5089,6 +5449,78 @@ def cmd_board(a):
         sys.stdout.write(json.dumps(b) + "\n")
     else:
         show_board(b)
+
+
+# ---------------- the post queue: lanes never post, the coordinator does
+
+POST_CHARS = 700  # what one Discord post (ctx post) takes without --long
+
+
+def post_dir(name, sent=False):
+    return run_dir(name) / "posts" / ("sent" if sent else "")
+
+
+def queued_posts(name, sent=False):
+    folder = post_dir(name, sent)
+    return sorted((load_json(f, {}) for f in folder.glob("*.json")), key=lambda x: x.get("id", "")) if folder.exists() else []
+
+
+def newest_post(name):
+    ids = [x.get("id", "") for x in queued_posts(name) + queued_posts(name, sent=True)]
+    return max(ids) if ids else ""
+
+
+def cmd_post(a):
+    """A lane's post, queued for the coordinator, who alone posts to Discord."""
+    bound = bound_lane()
+    if not bound:
+        die("`flow post` is for lanes: it queues a post for the run's coordinator. The coordinator posts itself "
+            "(`ctx post`), after `flow posts`", 2)
+    name, lane = bound
+    text = " ".join(a.text).strip()
+    if not text and not a.file:
+        die('flow post "<what happened>" [--file clip.mp4 ...]')
+    files = []
+    for f in a.file or []:
+        path = Path(f).resolve()
+        if not path.is_file():
+            die(f"no file {f}")
+        files.append(str(path))
+    pid = f"{time.strftime('%m%d-%H%M%S')}-{lane}-{os.urandom(2).hex()}"
+    write_json(post_dir(name) / f"{pid}.json", {"id": pid, "lane": lane, "text": text, "files": files, "at": time.time()})
+    journal(name, lane, event="note", text=f"queued post {pid}: {text[:120]}")
+    print(f"queued {pid} for the coordinator ({len(text)} characters, {len(files)} file(s)); it posts it, not you")
+    if len(text) > POST_CHARS:
+        print(f"WARNING: over {POST_CHARS} characters: the coordinator will cut or split it. Short posts read better")
+
+
+def cmd_posts(a):
+    """The coordinator's side of the queue: what lanes want posted, and marking what it posted."""
+    name = one_run(a)
+    if a.action == "sent":
+        if not a.ids:
+            die("flow posts sent <id ...> (the ids `flow posts` shows)")
+        for pid in a.ids:
+            src = post_dir(name) / f"{pid}.json"
+            if not src.exists():
+                die(f"no queued post {pid}", 2)
+            data = load_json(src, {})
+            write_json(post_dir(name, sent=True) / src.name, {**data, "sent": time.time()})
+            src.unlink()
+        print(f"marked {len(a.ids)} post(s) sent")
+        return
+    got = queued_posts(name)
+    if a.json:
+        sys.stdout.write(json.dumps(got) + "\n")
+        return
+    if not got:
+        print(f"no posts queued in {name}")
+    for x in got:
+        print(f"{x['id']} ({x['lane']}, {ago(x['at'])}):" + (f" {x['text']}" if x.get("text") else ""))
+        for f in x.get("files") or []:
+            print(f"  file: {f}" + ("" if Path(f).exists() else " (GONE)"))
+    if got:
+        print("post each with `ctx post` (you are the only one who posts), then `flow posts sent <id ...>`")
 
 
 def cmd_why(a):
@@ -5115,7 +5547,7 @@ def cmd_report(a):
     for l in lanes:
         e, c = entries[l], spec["lanes"][l]
         items = accept_items(c)
-        mapped = [i for i in items if i.get("case") and not i.get("human")]
+        mapped = [i for i in items if (i.get("case") or i.get("doc")) and not i.get("human")]
         rep = e.get("report") or {}
         out.append(f"| {l} | {lane_now(e)}" + (f" ({e.get('reason')})" if e.get("reason") else "") + " | "
                    + (rep.get("status") or "-") + " | " + (", ".join(f"`{x['from'][:7]}..{x['to'][:7]}`" for x in e.get("landed") or []) or "-")
@@ -5151,7 +5583,8 @@ def cmd_report(a):
             out.append(f"- Landed `{x['from'][:7]}..{x['to'][:7]}` {clock(x['at'])}" + (" (follow-up)" if x.get("followup") else "")
                        + ("" if x.get("pushed") else " NOT pushed"))
         for it in accept_items(c):
-            how = "for a human" if it.get("human") else "not mapped" if not it.get("case") else it["case"]
+            how = ("for a human" if it.get("human") else f"doc {it['doc']}" if it.get("doc") else
+                   "not mapped" if not it.get("case") else it["case"])
             runs = (e.get("cases") or {}).get(it.get("case") or "", [])
             got = f": last {runs[-1]['passes']}/{runs[-1]['runs']}" if runs else ""
             out.append(f"- Accept \"{it['text']}\": {how}{got}")
@@ -5359,6 +5792,10 @@ def proof_problems(name, lane, e, a):
     for it in items:
         if it.get("human"):
             continue
+        if it.get("doc"):
+            if not doc_done(tree, it["doc"]):
+                out.append(("unproven", f"\"{it['text']}\": {it['doc']} isn't committed on the branch"))
+            continue
         if not it.get("case"):
             out.append(("unmapped", f"\"{it['text']}\": no case proves it"))
             continue
@@ -5379,6 +5816,11 @@ def proof_problems(name, lane, e, a):
         elif b["result"] == "vacuous":
             out.append(("vacuous", f"{case} passes on base too (VACUOUS): it doesn't test this branch's code"))
     return out
+
+
+def doc_done(tree, path):
+    """A doc accept item is done when its file is committed (main's copy counts once the lane landed it)."""
+    return run(["git", "cat-file", "-e", f"HEAD:{path.replace(chr(92), '/').lstrip('/')}"], cwd=tree).returncode == 0
 
 
 def stop_gate(h):
@@ -5454,6 +5896,12 @@ def cmd_hook(a):
                                creationflags=NO_WINDOW)
             sys.stdout.write(p.stdout)
             return
+    if a.event == "post-guard":
+        reason = post_guard(h)
+        if reason:
+            flowui.builtins.print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}))
+        return
     if not _COMMON:
         return
     try:
@@ -5462,6 +5910,30 @@ def cmd_hook(a):
         return
     if reason:
         flowui.builtins.print(json.dumps({"decision": "block", "reason": reason}))
+
+
+POSTING = re.compile(r"(?<![\w.-])ctx(?:\.exe)?['\"]?\s+post\b")
+
+
+def post_guard(h):
+    """Claude Code's PreToolUse hook: only the coordinator posts to Discord. A subagent, or any session working in a
+    lane's worktree, is refused `ctx post` and told to queue it with `flow post`."""
+    tool = h.get("tool_input") or {}
+    command = tool.get("command") if isinstance(tool, dict) else None
+    if h.get("tool_name") not in ("Bash", "PowerShell") or not isinstance(command, str) or not POSTING.search(command):
+        return None
+    lane = None
+    if _COMMON:
+        try:
+            cwd = h.get("cwd")
+            lane = bound_lane(toplevel(cwd if cwd and Path(cwd).is_dir() else None))
+        except SystemExit:
+            lane = None
+    if not (h.get("agent_id") or h.get("agent_type") or lane):
+        return None
+    return ("Only the coordinator posts to Discord" + (f" (this is lane {lane[1]} of run {lane[0]})" if lane else
+            " (this is a subagent)") + ": queue it with `flow post \"<text>\" --file <clip>` instead. The "
+            "coordinator sees it on `flow board` and posts it.")
 
 
 ASSERTION = re.compile(r"\bt\.(ok|eq|near|throws|waitFor|fail|equal|expect)\b|\bassert\w*\s*\(|\bexpect\s*\(")
@@ -5942,9 +6414,12 @@ def land_checks(a, tree, bound):
             p = subprocess.run(cmd, cwd=tree, shell=True, capture_output=True, text=True, encoding="utf-8",
                                errors="replace", creationflags=NO_WINDOW,
                                env={**os.environ, "FLOW_NO_SPINNER": "1", "NO_COLOR": "1"})
+        to_outfile(f"--- output of `{cmd}` ---\n{(p.stdout + p.stderr).strip()}\n--- end of `{cmd}` ---")
         if p.returncode != 0:
             text = (p.stdout + p.stderr).strip()
             print(text[-4000:])
+            if len(text) > 4000 and OUTFILE:
+                print(f"(its whole output: {OUTFILE})")
             lines = [l.strip() for l in text.splitlines() if l.strip()]
             first = next((l for l in lines if re.search(r"error|✗|fail|unknown", l, re.I)), lines[-1] if lines else "")
             LAST["note"] = f"check `{cmd}` failed: {first[:160]}"  # `flow why` says what, not only "exit 1"
@@ -5995,6 +6470,15 @@ def cmd_health(a):
                 sys.exit(0 if last["ok"] else 1)
             time.sleep(10)
             continue
+        if last and last["sha"] != sha and not a.force and not a.targets and only_docs(main, last["sha"], sha):
+            data = {**last, "sha": sha, "at": time.time(), "new": [], "carried": last.get("carried") or last["sha"]}
+            write_json(HEALTH, data)
+            print(f"main {sha[:7]}: only files that never reach Studio changed since {last['sha'][:7]} "
+                  f"(flow.json health.ignore): its result stands")
+            if not a.watch:
+                show_health(data)
+                sys.exit(0 if data["ok"] else 1)
+            continue
         if not tree.exists():
             run(["git", "worktree", "prune"], cwd=main)
             run(["git", "worktree", "add", "--quiet", "--force", "--detach", str(tree), sha], cwd=main, check=True)
@@ -6014,6 +6498,16 @@ def cmd_health(a):
         LAST["note"] = "passes" if got["ok"] else f"{len(failed)} failing"
         if data["new"] or not a.watch:
             sys.exit(0 if got["ok"] else 1)
+
+
+def only_docs(tree, old, new):
+    """Every file that changed between two commits is one Studio never sees (flow.json health.ignore)."""
+    p = run(["git", "diff", "--name-only", f"{old}..{new}"], cwd=tree)
+    if p.returncode != 0:
+        return False
+    pats = [glob_re(g) for g in project()["health"]["ignore"]]
+    files = [l.strip() for l in p.stdout.splitlines() if l.strip()]
+    return bool(files) and all(any(r.match(f) for r in pats) for f in files)
 
 
 def show_health(h):
@@ -6079,8 +6573,7 @@ def cmd_resume(a):
             e = lane_entry(st, lane)
             if e["state"] in ("landed", "stopped"):
                 continue
-            who = (e.get("session") or {}).get("app")
-            print(f"  {lane}: " + (f"session {who}" if who else "no session") + (f", {e['tree']}" if e.get("tree") else ""))
+            print(f"  {lane}: " + (f"worktree {e['tree']}" if e.get("tree") else "not started"))
             print(f"    {next_step(name, lane, e, spec)}")
 
 
@@ -6490,6 +6983,79 @@ SERVER_CMDS = {"up", "down", "restart", "update", "status", "doctor", "where", "
 ADOPT_CMDS = {"up", "slot", "status", "ports", "register", "restart", "update", "down", "open"}
 
 
+OUT_CMDS = JOURNALED | {"report", "run", "lane", "board", "resume"}  # their whole output also goes to a file
+OUTS_KEPT = 200
+OUTFILE = None
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+class Tee:
+    """A stream that also writes into the command's output file (no colors, no spinner frames). A reader that went
+    away never stops the file."""
+
+    def __init__(self, stream, f):
+        self.stream, self.f, self.dead = stream, f, False
+
+    def write(self, s):
+        if not self.dead:
+            try:
+                self.stream.write(s)
+            except (OSError, ValueError):
+                self.dead = True
+        if "\r" not in s:  # spinner frames
+            try:
+                self.f.write(ANSI.sub("", s))
+                self.f.flush()
+            except (OSError, ValueError):
+                pass
+        return len(s)
+
+    def flush(self):
+        for x in (self.stream, self.f):
+            try:
+                x.flush()
+            except (OSError, ValueError):
+                pass
+
+    def isatty(self):
+        return not self.dead and self.stream.isatty()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def tee_output(cmd):
+    """Everything the command prints also goes to .git/flow/out/<time>-<cmd>.txt: a terminal or an agent's tool
+    that shows only the last lines loses nothing. Its path is printed first and last."""
+    global OUTFILE
+    folder = HERE / "out"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{time.strftime('%m%d-%H%M%S')}-{cmd}-{os.getpid()}.txt"
+        f = open(path, "w", encoding="utf-8", newline="\n")
+    except OSError:
+        return
+    f.write("flow " + " ".join(sys.argv[1:]) + f"\n{time.strftime('%Y-%m-%d %H:%M:%S')} in {os.getcwd()}\n\n")
+    OUTFILE = path
+    sys.stdout, sys.stderr = Tee(sys.stdout, f), Tee(sys.stderr, f)
+    flowui.builtins.print(f"full output: {path}", file=sys.stderr)
+    for old in sorted(folder.glob("*.txt"), key=lambda x: x.stat().st_mtime)[:-OUTS_KEPT]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def to_outfile(text):
+    """Text only the output file gets (a check's whole output, where the terminal shows its end)."""
+    if OUTFILE is not None and isinstance(sys.stdout, Tee):
+        try:
+            sys.stdout.f.write(ANSI.sub("", text).rstrip("\n") + "\n")
+            sys.stdout.f.flush()
+        except (OSError, ValueError):
+            pass
+
+
 def log_lane(cmd, code, began):
     """What a lane's session just ran, in the lane's journal."""
     bound = bound_lane()
@@ -6606,11 +7172,23 @@ def main():
     s.set_defaults(fn=cmd_push)
     s = sub.add_parser("stamp", help="write a fresh FlowStamp so Studio's synced copy can be verified")
     s.set_defaults(fn=cmd_stamp)
+    s = sub.add_parser("post", help="(lanes) queue a post for the run's coordinator, who alone posts to Discord")
+    s.add_argument("text", nargs="*", help="what to post")
+    s.add_argument("--file", action="append", help="a clip or picture to post with it (again for more)")
+    s.set_defaults(fn=cmd_post)
+    s = sub.add_parser("posts", help="(coordinator) the posts lanes queued; `flow posts sent <id ...>` after posting")
+    s.add_argument("action", nargs="?", choices=["show", "sent"], default="show")
+    s.add_argument("ids", nargs="*")
+    s.add_argument("--run", help="the run (default: the one open run)")
+    s.add_argument("--json", action="store_true", help="machine-readable")
+    s.set_defaults(fn=cmd_posts)
     s = sub.add_parser("luau", help="run Luau in a slot's Studio with this worktree's code, print what it returns")
     s.add_argument("file", nargs="?", help="a Luau file")
     s.add_argument("-e", "--code", help="Luau code instead of a file")
     s.add_argument("--dm", choices=["Edit", "Server", "Client"], help="datamodel (default Edit; Server with --play)")
     s.add_argument("--play", action="store_true", help="start play first if needed, and stop it again after")
+    s.add_argument("--plugin", action="store_true", help="in play: run as a plugin (Studio's command bar: its own "
+                   "module copies, plugin APIs) instead of as a script of the game (its live modules)")
     s.add_argument("--timeout", type=float, default=120, help="seconds the code may run (default 120)")
     job_options(s)
     s.set_defaults(fn=cmd_luau)
@@ -6721,8 +7299,9 @@ def main():
     slot_option(s)
     s.add_argument("--json", action="store_true", help="machine-readable")
     s.set_defaults(fn=cmd_studio)
-    s = sub.add_parser("hook", help="`flow hook stop`: Claude Code's Stop hook for lane sessions (JSON on stdin)")
-    s.add_argument("event", choices=["stop"])
+    s = sub.add_parser("hook", help="Claude Code hooks (JSON on stdin): `stop` (Stop: lanes finish their work), "
+                       "`post-guard` (PreToolUse: only the coordinator posts)")
+    s.add_argument("event", choices=["stop", "post-guard"])
     s.set_defaults(fn=cmd_hook)
     s = sub.add_parser("check")
     s.add_argument("files", nargs="*")
@@ -6748,6 +7327,8 @@ def main():
         if a.cmd in ADOPT_CMDS:
             adopt_slots()
     began, code = time.time(), 0
+    if a.cmd in OUT_CMDS and _COMMON:
+        tee_output(a.cmd)
     try:
         a.fn(a)
     except SystemExit as e:
@@ -6759,6 +7340,8 @@ def main():
     finally:
         if a.cmd in JOURNALED and _COMMON:
             log_lane(a.cmd, code, began)
+        if OUTFILE is not None:
+            flowui.builtins.print(f"full output: {OUTFILE}", file=sys.stderr)
     if a.cmd not in ("port", "pin") and not getattr(a, "json", False):
         update_notice()
 

@@ -146,8 +146,38 @@ def luau(studio, code, dm):
         raise ToolError(f"{dm} datamodel is not available in {studio['mode']} mode")
     if dm in ("Server", "Client") and (hit := devtest(studio, code, dm)) is not None:
         return hit
+    if "<<flowlog|tap" in code:  # flow's output tap: a few lines of the game's own when it starts
+        logs = studio.setdefault("logq", {})
+        if dm not in logs:
+            now = time.time()
+            lines = ([[now, "out", "game started"], [now, "error", "boom in Gun"], [now, "error", "boom in Gun"],
+                      [now, "out", "[DevTest] ready"]] if dm == "Server"
+                     else [[now, "out", "client hello"]]) + studio.get("extraLog", [])
+            logs[dm] = [[i + 1, *line] for i, line in enumerate(lines)]  # numbered, like the tap
+        return "<<flowlog|tap|flowlog>>"
+    if 'return "reset"' in code:  # flow replaces a tap that stopped answering
+        studio.setdefault("logq", {}).pop(dm, None)
+        return "reset"
+    if "B.Invoke, B" in code:  # the lines after the acknowledged one, 400 at a time; a late tap answers nothing
+        logs = studio.setdefault("logq", {})
+        if dm not in logs:
+            return "<<flowlog|none|flowlog>>"
+        if studio.get("lateTap") == dm:
+            return '<<flowlog|{"lines":[],"late":true}|flowlog>>'
+        ack = int(re.search(r"B\.Invoke, B, \d+, (\d+)\)", code).group(1))
+        logs[dm] = [l for l in logs[dm] if l[0] > ack]
+        return "<<flowlog|" + json.dumps({"lines": logs[dm][:400], "dropped": 0, "more": len(logs[dm]) > 400}) + "|flowlog>>"
+    if '"flowcompiles"' in code:
+        if "SYNTAX" in code:
+            raise ToolError("sabuiltin_Assistant.rbxm.Tools.ExecuteLuauTool:101: Failed to parse command code")
+        return "flowcompiles"
     jobs = studio.setdefault("jobs", {})
     name = re.search(r"FlowJob_\w+", code)
+    game = re.search(r'Instance\.new\("(Script|LocalScript)"\).*?S\.Source = (".*") S\.Parent = P', code, re.S)
+    if game:  # a script of the running game: its source is a Luau string
+        code = re.sub(r'\\(\d{3}|.)', lambda m: chr(int(m.group(1))) if m.group(1).isdigit() else
+                      {"n": "\n"}.get(m.group(1), m.group(1)), game.group(2)[1:-1])
+        studio.setdefault("scripts", []).append([game.group(1), dm])
     if "task.spawn(function() local R" in code:
         if name.group() in jobs:
             return "flowjob started"
@@ -197,6 +227,7 @@ def call(name, args):
         studio["mode"] = "Play" if args["is_start"] else "Edit"
         studio["plays"] = studio.get("plays", 0) + (1 if args["is_start"] else 0)
         studio["mark"] = studio["devtest"] = studio["result"] = None
+        studio["logq"] = {}
         out = "ok"
     elif name == "screen_capture":
         return [{"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(b"jpeg").decode()}]
