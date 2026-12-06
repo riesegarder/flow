@@ -180,6 +180,11 @@ flow run check <file>                  the plan against this machine: lanes per 
                                        waves of `after` gates, lanes that edit the same files, accept items without a case
                                        or doc
 flow run start <file> | list | close <run>
+flow run export <run> <folder> / flow run import <folder>
+                                       moving machines: export writes the run's plan, state, journals and queued posts into
+                                       a folder that travels (the memory repo); import on the other machine joins the
+                                       journals and takes each lane's newer state. Worktrees and branches stay where they
+                                       were made
 flow lane start <run> <lane> | note "..." | report ok|needs_human|failed --summary "..." [--test "..."]
           | stop | block | retry | show | allow-land
 flow gate [--wait] [--land]            parallel runs (below)
@@ -202,8 +207,9 @@ flow hook stop                         Claude Code's Stop hook (JSON on stdin): 
 flow hook post-guard                   Claude Code's PreToolUse hook (Bash and PowerShell): refuses `ctx post` to a subagent
                                        or in a lane's worktree, and says to queue it with `flow post`: only the coordinator
                                        posts
-flow resume [--run r]                  after a restart of the PC, the app or a session: removes locks a crash left, brings
-                                       slots back (when allowed), prints the lane's card, or where every lane is and what next
+flow resume [--run r] [--show]         after a restart of the PC, the app or a session: removes locks a crash left, brings
+                                       slots back (when allowed), prints the lane's card, or where every lane is and what next.
+                                       --show only prints: it changes nothing
 flow allow up --said "..." [--max N] [--hours 12] [--slots s ...] | --off
                                        the user's words that sessions may bring slots up; without them only the user does.
                                        --max defaults to the number of --slots named (at least 2). `flow allow` shows the
@@ -283,6 +289,7 @@ A run is a set of lanes, one session and worktree each. Its file:
 - A lane is `planned`, `coding` (shown as `gated`, `testing` or `landing` while that command runs), `blocked` (with a reason and what it needs), `landed` or `stopped`. flow refuses any other move. `flow lane report ok` ends it (a lane lands as often as it needs before that, and a follow-up after), `flow lane retry` opens it again. `flow lane allow-land` (the coordinator) lets a lane land before its gates.
 - `flow report <run>` is the morning report: a table of lanes, one Test in Studio list (accept items for a human and each report's `--test`), what needs a person (blocked lanes, proof gaps and their reasons, weakened tests in landed ranges, specs owed), main's health, then each lane: landings, accept items with their cases, new cases on base, its decisions file and its journal.
 - Past a limit a lane is blocked: it can still test, but lands only after `flow lane retry`.
+- Journal lines carry the machine. A quiet lane last seen on another machine, or whose commits are all on main under other hashes (rebased and landed elsewhere), isn't STUCK: the board says which. "Commits not on main" counts by content (`git cherry`), and the board and report say how many commits main health is behind.
 - `flow gate --wait` (a lane) and `flow board --wait-event` (the coordinator) are background commands: the app wakes the session when they return.
 
 **rojo-flow.** Slots are served by [rojo-flow](https://github.com/riesegarder/rojo-flow), not stock Rojo: its own server plus a Studio plugin without UI (`RojoFlowPlugin.rbxm`, next to the stock `RojoManagedPlugin.rbxm`). flow installs the plugin itself whenever it's missing or another rojo-flow version installed it; open Studios load it without a restart. flow lists every served slot's place and port in `~/.flow/places.json`; rojo-flow servers serve that file on `127.0.0.1:34870` (slots never get that port), and the plugin in each Studio looks its place up there every 3 s. A listed place syncs by itself, with no Connect and no confirmation; any other place is left alone. When its server dies the plugin keeps retrying, so restarting a slot Studio was connected to (`restart`, `update`, `up`, `slot`, or push restarting a crashed server) toasts "reconnecting", waits, and toasts "reconnected". `flow ports` needs nothing in Studio either: the plugin looks the new port up. rojo-flow servers refuse the stock Rojo plugin, so a slot is never synced twice. `FLOW_ROJO_RECONNECT=1`/`0` overrides the plugin detection.

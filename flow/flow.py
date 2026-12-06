@@ -46,7 +46,7 @@ from flowui import busy
 
 print = flowui.say  # colored output, plain when piped
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: no subprocess ever pops up a console window
 
@@ -4463,7 +4463,7 @@ def journal(name, lane, **line):
 
     def add():
         with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"t": round(time.time(), 1), **line}, ensure_ascii=False) + "\n")
+            f.write(json.dumps({"t": round(time.time(), 1), "machine": host(), **line}, ensure_ascii=False) + "\n")
             f.flush()
             os.fsync(f.fileno())
     patient(add)
@@ -4832,6 +4832,67 @@ def show_plan(found):
     return not any(level == "error" for level, _ in found)
 
 
+def run_export(name, dest):
+    """A run's files (plan, state, journals, queued posts) into a folder that travels (the memory repo), to go on
+    with it on another machine: `flow run import <folder>` there."""
+    run_spec(name)
+    if not dest:
+        die("flow run export <run> <folder>")
+    out = Path(dest) / name
+    if out.exists():
+        shutil.rmtree(out)
+    shutil.copytree(run_dir(name), out, ignore=shutil.ignore_patterns("*.bak", "seen.json"))
+    write_json(out / "exported.json", {"machine": host(), "at": time.time(), "main": head(main_checkout(), "main")})
+    print(f"exported {name} to {out}: on the other machine, `flow run import {out}`")
+
+
+def run_import(folder):
+    """Merge a run another machine exported: journals are joined (each line once, by time), each lane takes the
+    state that changed last, and the run's plan comes along when this machine hasn't got it."""
+    src = Path(folder)
+    if not (src / "run.json").exists() or not (src / "state.json").exists():
+        die(f"{src} isn't an exported run (no run.json and state.json)")
+    spec = load_json(src / "run.json", {}, strict=True)
+    name = spec.get("run") or src.name
+    check_run(spec, name)
+    there = load_json(src / "exported.json", {})
+    dst = run_dir(name)
+    dst.mkdir(parents=True, exist_ok=True)
+    with lease_lock():
+        if not (dst / "run.json").exists():
+            write_kept(dst / "run.json", spec)
+        theirs, mine = load_json(src / "state.json", {}, strict=True), run_state(name)
+        took = []
+        for lane, e in (theirs.get("lanes") or {}).items():
+            here = mine["lanes"].get(lane)
+            if not here or (e.get("since") or 0) > (here.get("since") or 0):
+                mine["lanes"][lane] = e
+                took.append(f"{lane} {e.get('state')}")
+        for key, pick in (("started", min), ("closed", max)):
+            got = [x for x in (mine.get(key), theirs.get(key)) if x]
+            if got:
+                mine[key] = pick(got)
+        write_kept(dst / "state.json", mine)
+        for f in src.glob("*.jsonl"):
+            lines = {}
+            for path in (dst / f.name, f):
+                if path.exists():
+                    for raw in read_raw(path).splitlines():
+                        if raw.strip():
+                            lines.setdefault(raw.strip(), json.loads(raw).get("t", 0))
+            (dst / f.name).write_text("".join(l + "\n" for l, _ in sorted(lines.items(), key=lambda x: x[1])),
+                                      encoding="utf-8")
+        for f in (src / "posts").rglob("*.json") if (src / "posts").exists() else []:
+            target = dst / f.relative_to(src)
+            if not target.exists() and not (dst / "posts" / "sent" / f.name).exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(f, target)
+    print(f"imported {name} from {there.get('machine', 'another machine')}"
+          + (f" ({clock(there['at'])}, main was {there['main'][:7]})" if there.get("at") else "") + ": "
+          + (", ".join(took) if took else "no lane was newer there"))
+    print("lane worktrees and branches stay on the machine that made them: `git fetch` theirs, or go on from main")
+
+
 def cmd_run(a):
     if a.action == "list":
         for name in open_runs():
@@ -4840,7 +4901,12 @@ def cmd_run(a):
             print("no run is open on this machine")
         return
     if not a.target:
-        die(f"flow run {a.action} needs a " + ("run file" if a.action == "start" else "run"))
+        die(f"flow run {a.action} needs a " + ("run file" if a.action in ("start", "check") else
+                                               "folder" if a.action == "import" else "run"))
+    if a.action == "export":
+        return run_export(a.target, a.dest)
+    if a.action == "import":
+        return run_import(a.target)
     if a.action == "close":
         spec = run_spec(a.target)
         with lease_lock():
@@ -5004,7 +5070,7 @@ def cmd_lane(a):
         if landed:
             print("landed: " + ", ".join(f"{x['from'][:7]}..{x['to'][:7]}" for x in landed))
         tree = e.get("tree")
-        ahead = count(tree, "main..HEAD") if status == "ok" and tree and Path(tree).exists() else 0
+        ahead = not_on_main(tree) if status == "ok" and tree and Path(tree).exists() else 0
         if ahead:
             print(f"WARNING: {ahead} commit(s) of {lane}'s branch aren't on main: they don't land unless you `flow land` "
                   "them (a done lane may still land a follow-up)")
@@ -5108,7 +5174,10 @@ def next_step(name, lane, e, spec):
         return f"go on with the {len(dirty)} uncommitted file(s), commit, `flow test`, then `flow land`"
     if tests and tests[-1].get("code"):
         return f"its last `flow {tests[-1]['cmd'][:60]}` failed (exit {tests[-1]['code']}): fix that"
-    ahead = count(tree, "main..HEAD")
+    ahead = not_on_main(tree)
+    if not ahead and count(tree, "main..HEAD"):
+        return ("its commits are on main under other hashes (landed after a rebase, maybe on another machine): the next "
+                "step, or `flow lane report ok --summary \"...\"` when the lane is done")
     if not ahead and e.get("landed"):
         return (f"landed {len(e['landed'])} time(s), nothing left on the branch: the next step, or `flow lane report ok "
                 "--summary \"...\"` when the lane is done")
@@ -5140,7 +5209,7 @@ def lane_card(name, lane):
         print(f"  worktree: {tree}" + ("" if there else " (gone)") + f", branch {e.get('branch')}")
         if there:
             dirty = changed_files_of(tree)
-            print(f"  {count(tree, 'main..HEAD')} commit(s) not on main, {len(dirty)} uncommitted file(s)"
+            print(f"  {not_on_main(tree)} commit(s) not on main, {len(dirty)} uncommitted file(s)"
                   + (": " + ", ".join(dirty[:8]) if dirty else ""))
     if e.get("report"):
         print(f"  report: {e['report']['status']}: {e['report']['summary']}")
@@ -5228,7 +5297,26 @@ def last_sign(name, lane, e):
 def stuck(name, lane, e, spec):
     after = spec["lanes"][lane].get("stuckAfter", spec.get("stuckAfter", STUCK_AFTER)) * 60
     return (lane_now(e) == "coding" and not open_gates(name, lane, "after")
-            and time.time() - last_sign(name, lane, e) > after)
+            and time.time() - last_sign(name, lane, e) > after and not elsewhere(name, lane, e))
+
+
+def not_on_main(tree):
+    """Commits of a branch whose changes aren't on main: by content, so a branch rebased and landed elsewhere (other
+    hashes, maybe another machine) counts 0."""
+    return unmerged(tree, "HEAD")
+
+
+def elsewhere(name, lane, e):
+    """Why a quiet lane isn't stuck here: it was last seen on another machine, or its commits are all on main under
+    other hashes. None when neither."""
+    lines = journal_lines(name, lane)
+    seen = next((l.get("machine") for l in reversed(lines) if l.get("machine")), None)
+    if seen and seen != host():
+        return f"last seen on {seen}"
+    tree = e.get("tree")
+    if tree and Path(tree).exists() and count(tree, "main..HEAD") and not not_on_main(tree):
+        return "its commits are on main under other hashes (landed after a rebase)"
+    return None
 
 
 def over_time(name, lane, e, spec):
@@ -5252,6 +5340,7 @@ def board(name):
                       if lane_now(e) != e["state"] else None, "stuck": stuck(name, lane, e, spec),
                       "branch": e.get("branch"), "tree": e.get("tree"), "session": (e.get("session") or {}).get("app"),
                       "lastSign": last_sign(name, lane, e), "counts": e.get("counts") or {},
+                      "elsewhere": elsewhere(name, lane, e) if e["state"] == "coding" else None,
                       "landed": e.get("landed") or [], "report": e.get("report"),
                       "note": next(({"text": l["text"], "at": l.get("t")} for l in reversed(journal_lines(name, lane))
                                     if l.get("event") == "note"), None) if lane_now(e) not in ("landed", "stopped") else None,
@@ -5283,7 +5372,8 @@ def board(name):
     health = load_json(HEALTH, None)
     return {"run": name, "lanes": lanes, "slots": slots, "queue": [f"{e['what']} ({who(e['tree'])})" for e in queued],
             "landing": [who(e["tree"]) + (" landing now" if e.get("turn") else "") for e in landing],
-            "landingHold": landing_hold(), "health": health, "host": host_memory(),
+            "landingHold": landing_hold(), "health": health and {**health, "behind": count(main_checkout(), f"{health['sha']}..main")},
+            "host": host_memory(),
             "notice": load_json(NOTICE, None), "quarantine": sorted(quarantine(main_checkout())),
             "owed": load_json(OWED, []), "posts": queued_posts(name), "newestPost": newest_post(name),
             "grant": {k: grant()[k] for k in ("max", "until", "said")} if grant() else None}
@@ -5354,7 +5444,8 @@ def show_board(b):
         print(f"  {l['lane']}: {l['state']}" + (f" ({l['doing']})" if l["doing"] else "")
               + (f" {l['reason']}: {l['need']}" if l["reason"] else "")
               + (f", waits for {', '.join(l['waitsFor'])}" if l["waitsFor"] else "")
-              + (", STUCK" if l["stuck"] else "") + (f", {l['overTime']:g}h OVER its time budget" if l.get("overTime") else "")
+              + (", STUCK" if l["stuck"] else "") + (f", {l['elsewhere']}" if l.get("elsewhere") else "")
+              + (f", {l['overTime']:g}h OVER its time budget" if l.get("overTime") else "")
               + (f", last sign {ago(l['lastSign'])}" if l["lastSign"] and l["state"] not in ("landed", "stopped", "planned") else "")
               + (f", {l['branch']}" if l["branch"] else "")
               + (f", report {l['report']['status']}" if l["report"] else "")
@@ -5383,7 +5474,8 @@ def show_board(b):
                                                                  if free < LOW_MEMORY_GB else ""))
     h = b["health"]
     if h:
-        print(f"  main health at {h['sha'][:7]} ({clock(h['at'])}): " + ("passes" if h["ok"] else f"{len(h['failed'])} failing: "
+        print(f"  main health at {h['sha'][:7]} ({clock(h['at'])}" + (f", {h['behind']} commit(s) behind main" if h.get("behind") else "")
+              + "): " + ("passes" if h["ok"] else f"{len(h['failed'])} failing: "
               + ", ".join(h["failed"][:5])) + (f"; new since {h['since'][:7]}: {', '.join(h['new'][:5])}" if h.get("new") else ""))
     if b["quarantine"]:
         print(f"  quarantine: {len(b['quarantine'])} case(s)")
@@ -5595,7 +5687,9 @@ def cmd_report(a):
     h = load_json(HEALTH, None)
     out += ["", "## Needs a person", ""] + ([f"- {x}" for x in attention + [f"main {o}" for o in owed]] or ["- nothing"])
     out += ["", "## Main", "", f"- main is at `{head(main, 'main')[:7]}`" + (
-        f"; DevTest all at `{h['sha'][:7]}` ({clock(h['at'])}): " + ("passes" if h["ok"] else f"{len(h['failed'])} failing: "
+        f"; DevTest all at `{h['sha'][:7]}` ({clock(h['at'])}" + (f", {count(main, h['sha'] + '..main')} commit(s) behind main"
+                                                                  if count(main, h['sha'] + '..main') else "")
+        + "): " + ("passes" if h["ok"] else f"{len(h['failed'])} failing: "
                                                                     + ", ".join(h["failed"][:8])) if h else "; `flow health` never ran")]
     for l in lanes:
         e, c = entries[l], spec["lanes"][l]
@@ -6562,13 +6656,14 @@ def clean_locks():
 
 
 def cmd_resume(a):
-    """What to do after a restart of the machine, the app or a session: everything from files."""
-    for path in clean_locks():
+    """What to do after a restart of the machine, the app or a session: everything from files. --show changes
+    nothing: no locks removed, no slots brought back, no session recorded."""
+    for path in [] if a.show else clean_locks():
         print(f"removed a lock a crash left: {path}")
     bound = bound_lane()
     cfg = config()
     down = [x for x in (grant() or {}).get("slots", list(cfg["slots"])) if not slot_report(cfg, x)[3]]
-    if down and grant():
+    if down and grant() and not a.show:
         for slot in bring_back():
             print(f"{slot} is back")
         down = [x for x in grant()["slots"] if not slot_report(cfg, x)[3]] if grant() else down
@@ -6579,6 +6674,9 @@ def cmd_resume(a):
     if git_out(["remote"], main) and count(main, "origin/main..main"):
         print(f"local main has {count(main, 'origin/main..main')} commit(s) that aren't pushed: `git -C \"{main}\" push origin main`")
     if bound and not a.all:
+        if a.show:
+            lane_card(*bound)
+            return
         with lane_edit(*bound) as e:
             ids = session_ids()
             if any(ids.values()):
@@ -7258,9 +7356,10 @@ def main():
     s.add_argument("--off", action="store_true", help="end it")
     s.set_defaults(fn=cmd_allow)
     s = sub.add_parser("run", help="parallel runs: check <run file> (the plan against slots, files, cases), start <run "
-                       "file>, list, close <run>")
-    s.add_argument("action", choices=["check", "start", "list", "close"])
-    s.add_argument("target", nargs="?", help="the run file, or the run to close")
+                       "file>, list, close <run>, export <run> <folder>, import <folder> (moving machines)")
+    s.add_argument("action", choices=["check", "start", "list", "close", "export", "import"])
+    s.add_argument("target", nargs="?", help="the run file, the run (close, export) or the exported folder (import)")
+    s.add_argument("dest", nargs="?", help="export: the folder to write the run into (one that travels: the memory repo)")
     s.set_defaults(fn=cmd_run)
     s = sub.add_parser("lane", help="a run's lane: start <run> <lane>, note, report ok|needs_human|failed, stop, block, "
                        "retry, show, allow-land (the coordinator lets it land before its gates)")
@@ -7320,6 +7419,7 @@ def main():
     s = sub.add_parser("resume", help="after a restart: bring slots back (when allowed), say where every lane is")
     s.add_argument("--run")
     s.add_argument("--all", action="store_true", help="the whole run, also from a lane's worktree")
+    s.add_argument("--show", action="store_true", help="only say where everything is: change nothing")
     s.set_defaults(fn=cmd_resume)
     s = sub.add_parser("studio", help="`flow studio check`: which Studios flow can reach, and how")
     s.add_argument("action", choices=["check"])

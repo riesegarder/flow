@@ -875,3 +875,66 @@ def test_a_builder_outside_a_run_queues_and_the_coordinator_waits_for_it(world):
     assert [(x["lane"], x["text"], x["run"]) for x in got] == [("builder", "shield landed", None)]
     assert world.flow(world.main, "posts", "sent", got[0]["id"])[0] == 0
     assert "no posts queued" in world.flow(world.main, "posts")[1]
+
+
+def test_a_run_moves_to_another_machine_and_back(world, tmp_path):
+    start_run(world)
+    one = lane(world, "one")
+    assert world.flow(one, "lane", "note", "half done on the laptop")[0] == 0
+    out_dir = tmp_path / "memory"
+    rc, out, err = world.flow(world.main, "run", "export", "r1", str(out_dir))
+    assert rc == 0 and "flow run import" in out, out + err
+    exported = out_dir / "r1"
+    assert (exported / "state.json").exists() and (exported / "one.jsonl").exists()
+    # the other machine went on: one landed there, with a journal line of its own
+    st = json.loads((exported / "state.json").read_text())
+    st["lanes"]["one"].update(state="landed", since=time.time() + 5)
+    (exported / "state.json").write_text(json.dumps(st))
+    with open(exported / "one.jsonl", "a") as f:
+        f.write(json.dumps({"t": time.time() + 5, "machine": "OTHER-PC", "event": "note", "text": "landed on the PC"}) + "\n")
+    rc, out, err = world.flow(world.main, "run", "import", str(exported))
+    assert rc == 0 and "one landed" in out, out + err
+    assert entry(world, "one")["state"] == "landed"
+    why = world.flow(world.main, "why", "r1", "one")[1]
+    assert why.count("half done on the laptop") == 1 and "landed on the PC" in why
+
+
+def test_a_lane_last_seen_on_another_machine_isnt_stuck(world):
+    spec = json.loads(json.dumps(RUN))
+    spec["stuckAfter"] = 0.01
+    start_run(world, spec)
+    lane(world, "one")
+    path = world.main / ".git" / "flow" / "runs" / "r1" / "one.jsonl"
+    with open(path, "a") as f:
+        f.write(json.dumps({"t": time.time(), "machine": "OTHER-PC", "event": "note", "text": "there"}) + "\n")
+    time.sleep(2)
+    board = world.flow(world.main, "board")[1]
+    assert "last seen on OTHER-PC" in board and "STUCK" not in board.split("one:")[1].split("\n")[0], board
+
+
+def test_commits_on_main_under_other_hashes_count_as_landed(world):
+    start_run(world)
+    one = lane(world, "one")
+    commit(one, "feature.luau", "return 7\n")
+    commit(world.main, "other.luau")  # main moved meanwhile, so the pick gets another hash
+    git(world.main, "cherry-pick", out_of("git", "rev-parse", "HEAD", cwd=one))  # landed elsewhere, other hash
+    out = world.flow(one, "lane", "show")[1]
+    assert "0 commit(s) not on main" in out and "under other hashes" in out, out
+
+
+def test_resume_show_changes_nothing(world):
+    start_run(world)
+    one = lane(world, "one")
+    lock = world.main / ".git" / "index.lock"
+    lock.write_text("")
+    os.utime(lock, (1, 1))  # older than this start of the machine: a crash left it
+    rc, out, err = world.flow(one, "resume", "--show")
+    assert rc == 0 and "r1 / one" in out and lock.exists(), out + err
+    lock.unlink()
+
+
+def test_the_board_says_how_old_main_health_is(world):
+    assert world.flow(world.main, "health", "Good")[0] == 0
+    commit(world.main, "later.luau")
+    start_run(world)
+    assert "1 commit(s) behind main" in world.flow(world.main, "board")[1]
