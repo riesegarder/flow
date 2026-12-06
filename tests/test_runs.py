@@ -863,3 +863,15 @@ def test_health_keeps_its_result_when_only_docs_changed(world):
     assert rc == 0 and "its result stands" in out, out + err
     assert sum(s.get("plays", 0) for s in world.studios().values()) == runs
     assert world.state("main-health.json")["sha"] == out_of("git", "rev-parse", "HEAD", cwd=world.main)
+
+
+def test_a_builder_outside_a_run_queues_and_the_coordinator_waits_for_it(world):
+    tree = world.session("builder")
+    waiting = world.start(world.main, "posts", "--wait", "--timeout", "2", "--json")
+    time.sleep(3)
+    rc, out, err = world.flow(tree, "post", "shield landed")
+    assert rc == 0 and "queued" in out, out + err
+    got = json.loads(waiting.communicate(timeout=240)[0])
+    assert [(x["lane"], x["text"], x["run"]) for x in got] == [("builder", "shield landed", None)]
+    assert world.flow(world.main, "posts", "sent", got[0]["id"])[0] == 0
+    assert "no posts queued" in world.flow(world.main, "posts")[1]

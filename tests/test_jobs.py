@@ -30,8 +30,20 @@ def test_the_same_code_isnt_pushed_again(world):
 
     assert pushed()
     assert not pushed()
-    (tree / "a.luau").write_text("return 3\n")  # uncommitted: the stamp can't tell, so push
+    (tree / "a.luau").write_text("return 3\n")  # uncommitted: a new tree, so push
     assert pushed()
+    assert not pushed()  # the same uncommitted tree: the stage has it
+    (tree / "a.luau").write_text("return 4\n")
+    assert pushed()
+
+
+def test_kept_play_takes_jobs_with_uncommitted_edits(world):
+    tree = world.session("a")
+    (tree / "a.luau").write_text("return 8\n")
+    rc, out, err = devtest(world, tree, "Good", "--keep-play")
+    assert rc == 0, err
+    rc, again, err = luau(world, tree, "--dm", "Server")
+    assert rc == 0 and again["slot"] == out["slot"], err
 
 
 def test_plain_output_is_only_the_result(world):

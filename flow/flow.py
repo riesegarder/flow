@@ -46,7 +46,7 @@ from flowui import busy
 
 print = flowui.say  # colored output, plain when piped
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: no subprocess ever pops up a console window
 
@@ -2877,12 +2877,16 @@ def stamp_base(src):
 
 
 def stage_stamp(src, dst):
-    """The stage's stamp when it already has src's exact code (same commit, nothing uncommitted), else None."""
+    """The stage's stamp when it already has src's exact code, else None. With uncommitted edits: when the last push
+    to it was of exactly this tree (`flow push` remembers it)."""
     path = dst / stamp_path()
     base = stamp_base(src)
-    if base.endswith("+dirty") or not path.exists():
+    if not path.exists():
         return None
     value = path.read_text(encoding="utf-8").strip()
+    if base.endswith("+dirty"):
+        rec = load_json(PUSHED, {}).get(str(Path(dst).resolve()).lower())
+        return value if rec and rec.get("stamp") == value and rec.get("code") == code_id(src) else None
     return value if value.startswith(base + ":") else None
 
 
@@ -2898,6 +2902,10 @@ def write_stamp(root, src):
     value = f"{stamp_base(src)}:{os.urandom(3).hex()}"
     (root / stamp_path()).parent.mkdir(parents=True, exist_ok=True)
     (root / stamp_path()).write_text(value, encoding="utf-8")
+    with lease_lock():
+        pushed = load_json(PUSHED, {})
+        pushed[str(Path(root).resolve()).lower()] = {"code": code_id(src), "stamp": value, "at": time.time()}
+        write_json(PUSHED, pushed)
     print(value)
     return value
 
@@ -3393,6 +3401,7 @@ def log_tap(dm):
 LOG_RESET = ('local T = game:GetService("TestService") for _, x in {T:FindFirstChild("FlowLog"), '
              'T:FindFirstChild("FlowLogTapping"), game:GetService("ServerScriptService"):FindFirstChild("FlowLogTap"), '
              'game:GetService("ReplicatedFirst"):FindFirstChild("FlowLogTap")} do x:Destroy() end return "reset"')
+PUSHED = HERE / "pushed.json"  # {stage: {code, stamp}}: the exact tree each stage got last
 LOG_KEEP = 50000  # lines a tap keeps for flow; more are counted as dropped
 LOG_BYTES = 12000  # text per answer: JSON may grow it six times, and Studio cuts an answer at 100000 characters
 LOG_EVERY = 2  # seconds between takes while a job runs
@@ -5457,7 +5466,8 @@ POST_CHARS = 700  # what one Discord post (ctx post) takes without --long
 
 
 def post_dir(name, sent=False):
-    return run_dir(name) / "posts" / ("sent" if sent else "")
+    """A run's post queue, or (name None) the one for work outside runs."""
+    return (run_dir(name) if name else HERE) / "posts" / ("sent" if sent else "")
 
 
 def queued_posts(name, sent=False):
@@ -5471,12 +5481,13 @@ def newest_post(name):
 
 
 def cmd_post(a):
-    """A lane's post, queued for the coordinator, who alone posts to Discord."""
-    bound = bound_lane()
-    if not bound:
-        die("`flow post` is for lanes: it queues a post for the run's coordinator. The coordinator posts itself "
-            "(`ctx post`), after `flow posts`", 2)
-    name, lane = bound
+    """A post from a lane or a builder, queued for the coordinator, who alone posts to Discord."""
+    tree = toplevel()
+    bound = bound_lane(tree)
+    if not bound and same_path(tree, main_checkout()):
+        die("`flow post` is for lanes and builders in their own worktrees: it queues a post for the coordinator. The "
+            "coordinator posts itself (`ctx post`), after `flow posts`", 2)
+    name, lane = bound or (None, tree.name)
     text = " ".join(a.text).strip()
     if not text and not a.file:
         die('flow post "<what happened>" [--file clip.mp4 ...]')
@@ -5487,36 +5498,50 @@ def cmd_post(a):
             die(f"no file {f}")
         files.append(str(path))
     pid = f"{time.strftime('%m%d-%H%M%S')}-{lane}-{os.urandom(2).hex()}"
-    write_json(post_dir(name) / f"{pid}.json", {"id": pid, "lane": lane, "text": text, "files": files, "at": time.time()})
-    journal(name, lane, event="note", text=f"queued post {pid}: {text[:120]}")
+    write_json(post_dir(name) / f"{pid}.json", {"id": pid, "lane": lane, "text": text, "files": files, "at": time.time(),
+                                                "run": name})
+    if name:
+        journal(name, lane, event="note", text=f"queued post {pid}: {text[:120]}")
     print(f"queued {pid} for the coordinator ({len(text)} characters, {len(files)} file(s)); it posts it, not you")
     if len(text) > POST_CHARS:
         print(f"WARNING: over {POST_CHARS} characters: the coordinator will cut or split it. Short posts read better")
 
 
+def all_posts(a):
+    """The posts queued in the run named, else in every open run and outside runs."""
+    names = [a.run] if a.run else [*open_runs(), None]
+    return [x for n in names for x in queued_posts(n)]
+
+
 def cmd_posts(a):
-    """The coordinator's side of the queue: what lanes want posted, and marking what it posted."""
-    name = one_run(a)
+    """The coordinator's side of the queue: what lanes and builders want posted, and marking what it posted."""
+    if a.run:
+        run_spec(a.run)
     if a.action == "sent":
         if not a.ids:
             die("flow posts sent <id ...> (the ids `flow posts` shows)")
         for pid in a.ids:
-            src = post_dir(name) / f"{pid}.json"
-            if not src.exists():
+            data = next((x for x in all_posts(a) if x.get("id") == pid), None)
+            if not data:
                 die(f"no queued post {pid}", 2)
-            data = load_json(src, {})
-            write_json(post_dir(name, sent=True) / src.name, {**data, "sent": time.time()})
+            src = post_dir(data.get("run")) / f"{pid}.json"
+            write_json(post_dir(data.get("run"), sent=True) / src.name, {**data, "sent": time.time()})
             src.unlink()
         print(f"marked {len(a.ids)} post(s) sent")
         return
-    got = queued_posts(name)
+    end = time.time() + (a.timeout or 0) * 60
+    got = all_posts(a)
+    while a.wait and not got and time.time() < end:  # a background command: returns when a post comes
+        time.sleep(2)
+        got = all_posts(a)
     if a.json:
         sys.stdout.write(json.dumps(got) + "\n")
         return
     if not got:
-        print(f"no posts queued in {name}")
+        print("no posts queued" + (f" in {a.timeout:g} min" if a.wait else ""))
     for x in got:
-        print(f"{x['id']} ({x['lane']}, {ago(x['at'])}):" + (f" {x['text']}" if x.get("text") else ""))
+        print(f"{x['id']} ({x['lane']}" + (f" of {x['run']}" if x.get("run") else "") + f", {ago(x['at'])}):"
+              + (f" {x['text']}" if x.get("text") else ""))
         for f in x.get("files") or []:
             print(f"  file: {f}" + ("" if Path(f).exists() else " (GONE)"))
     if got:
@@ -7172,14 +7197,16 @@ def main():
     s.set_defaults(fn=cmd_push)
     s = sub.add_parser("stamp", help="write a fresh FlowStamp so Studio's synced copy can be verified")
     s.set_defaults(fn=cmd_stamp)
-    s = sub.add_parser("post", help="(lanes) queue a post for the run's coordinator, who alone posts to Discord")
+    s = sub.add_parser("post", help="(lanes, builders) queue a post for the coordinator, who alone posts to Discord")
     s.add_argument("text", nargs="*", help="what to post")
     s.add_argument("--file", action="append", help="a clip or picture to post with it (again for more)")
     s.set_defaults(fn=cmd_post)
     s = sub.add_parser("posts", help="(coordinator) the posts lanes queued; `flow posts sent <id ...>` after posting")
     s.add_argument("action", nargs="?", choices=["show", "sent"], default="show")
     s.add_argument("ids", nargs="*")
-    s.add_argument("--run", help="the run (default: the one open run)")
+    s.add_argument("--run", help="only this run's (default: every open run's and the ones outside runs)")
+    s.add_argument("--wait", action="store_true", help="wait until a post is queued (run it in the background)")
+    s.add_argument("--timeout", type=float, default=30, help="--wait: minutes at most (default 30)")
     s.add_argument("--json", action="store_true", help="machine-readable")
     s.set_defaults(fn=cmd_posts)
     s = sub.add_parser("luau", help="run Luau in a slot's Studio with this worktree's code, print what it returns")

@@ -124,7 +124,7 @@ flow luau <file | -e code> [--dm Edit|Server|Client] [--play] [--plugin] [--time
                                        (sessions) run Luau in a slot's Studio with this worktree's code and print what it
                                        returns (tables as JSON). Takes any free connected slot for this one job and gives it
                                        back; queues when none is free (--no-wait: exit 3). Pushes first unless the stage
-                                       already has this exact commit. --play starts play first and stops it after. In play
+                                       already has this exact code (a commit, or the same uncommitted edits as its last push). --play starts play first and stops it after. In play
                                        the code runs as a script of the game (a Script in ServerScriptService, a LocalScript
                                        in the player's PlayerScripts), so `require` gives the running game's modules with
                                        their live state; --plugin runs it as Studio's command bar does (its own fresh module
@@ -183,10 +183,13 @@ flow run start <file> | list | close <run>
 flow lane start <run> <lane> | note "..." | report ok|needs_human|failed --summary "..." [--test "..."]
           | stop | block | retry | show | allow-land
 flow gate [--wait] [--land]            parallel runs (below)
-flow post "..." [--file f ...]         (lanes) queue a post for the run's coordinator: lanes never post to Discord
-flow posts [show | sent <id ...>] [--json]
-                                       (the coordinator) what lanes queued, each with its files; post them with `ctx post`,
-                                       then mark them sent
+flow post "..." [--file f ...]         (lanes, builders) queue a post for the coordinator, from your own worktree (a lane's
+                                       goes into its run, anyone else's into the queue outside runs): they never post to
+                                       Discord themselves
+flow posts [show | sent <id ...>] [--run r] [--wait [--timeout 30]] [--json]
+                                       (the coordinator) what lanes and builders queued, each with its files; post them with
+                                       `ctx post`, then mark them sent. --wait (a background command) returns once one is
+                                       queued
 flow board [--wait-event [--lanes]] [--json], flow why [run lane], flow report <run> [--out f]
                                        (board: each lane's last `flow lane note`, each slot's job and how long it's run,
                                        lanes ready to start, posts queued, free RAM; --wait-event wakes on a new post too;
