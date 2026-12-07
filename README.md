@@ -45,6 +45,7 @@ Optional, in the project root. Everything has a default; give only what differs.
     "s2": { "placeId": 78112935310712, "label": "scratch 2" },
     "pc": { "placeId": 81087880746986, "hosts": ["DESKTOP-F6CQCB9"] }
   },
+  "studio": { "quality": 1, "captureQuality": 21 },
   "builtin": { "output": "error", "unused": "error", "const": "warn", "server-only": "warn" },
   "ignore": [".lune/**", "tests/**"],
   "reservedPorts": [37870],
@@ -61,6 +62,7 @@ Optional, in the project root. Everything has a default; give only what differs.
 ```
 
 - `slots`: the scratch places, written by `flow slot` (commit it: a new device gets every slot without typing place ids again). Order matters: ports count up from the main place port in this order. `hosts` limits a slot to those machines (`flow slot <name> <placeId> --here`). Ports are per machine and never stored here.
+- `studio.quality`: the render quality (1-21) every Studio job sets before it runs (default 1: least RAM and GPU while tests run). `studio.captureQuality`: the level `flow shot` and `flow clip` set for the capture (default 21, the highest); the resting level is set again after the capture, also when it fails or times out. A slot's own `"quality"` / `"captureQuality"` in `slots` win over these; `null` leaves Studio's level alone (a `--quality` job then puts back what was there). flow sets both `settings().Rendering.QualityLevel` and `EditQualityLevel`, one setting for the whole Studio (Edit and play). A job killed mid-way leaves its level until the slot's next job. At 21 a clip records fewer frames per second on a busy machine.
 - `stamp.file` is where `flow push` writes the stamp (git-excluded); `stamp.instance` is where it shows up in the game once Rojo syncs it (a StringValue). `stamp.hint`: extra lines printed after a push, `{stamp}` is replaced by the new stamp (e.g. how to start the project's test harness).
 - `generated`: paths `flow check` refuses edits to.
 - `builtin`: the built-in Luau checks, each `"error"`, `"warn"` or `"off"`. `output` = print/warn without a `prefixedlogger`, `unused` = locals never used, `const` = `local` never reassigned, `server-only` = server APIs in `/Shared/` without an `IsServer` guard.
@@ -120,7 +122,7 @@ flow push                              (sessions) mirror this worktree, HEAD + u
                                        (reinstalls the stage's packages first), but only when nobody is connected or the
                                        plugin reconnects by itself; otherwise a package change refuses (`flow up s`) and a
                                        project change warns.
-flow luau <file | -e code> [--dm Edit|Server|Client] [--play] [--plugin] [--timeout 120] [--slot s] [--no-wait] [--json]
+flow luau <file | -e code> [--dm Edit|Server|Client] [--play] [--plugin] [--timeout 120] [--quality 1-21] [--slot s] [--no-wait] [--json]
                                        (sessions) run Luau in a slot's Studio with this worktree's code and print what it
                                        returns (tables as JSON). Takes any free connected slot for this one job and gives it
                                        back; queues when none is free (--no-wait: exit 3). Pushes first unless the stage
@@ -128,9 +130,10 @@ flow luau <file | -e code> [--dm Edit|Server|Client] [--play] [--plugin] [--time
                                        the code runs as a script of the game (a Script in ServerScriptService, a LocalScript
                                        in the player's PlayerScripts), so `require` gives the running game's modules with
                                        their live state; --plugin runs it as Studio's command bar does (its own fresh module
-                                       copies, plugin APIs). Edit runs as a plugin. Exit 1 the code failed, 3 no slot,
+                                       copies, plugin APIs). Edit runs as a plugin. --quality: Studio's render quality for
+                                       this job only (default flow.json studio.quality, 1). Exit 1 the code failed, 3 no slot,
                                        Studio busy or timed out, 4 no Studio reachable, 5 stale stamp
-flow test <target ...> [--repeat N] [--keep-play] [--timeout 300] [--no-retry] [--shards N] [--slot s] [--no-wait] [--json]
+flow test <target ...> [--repeat N] [--keep-play] [--timeout 300] [--no-retry] [--shards N] [--quality 1-21] [--slot s] [--no-wait] [--json]
                                        (sessions) run DevTest specs (`Spec`, `"Spec.case name"` or `all`) in a slot's Studio
                                        with this worktree's code: takes a slot and pushes like `flow luau`, plays, runs, prints
                                        the failures and the console's errors and warnings outside [DevTest], stops play.
@@ -145,15 +148,17 @@ flow test <target ...> [--repeat N] [--keep-play] [--timeout 300] [--no-retry] [
                                        joins their results. The last lines before the totals say why each case
                                        failed (its first error line). Exit 1 a case failed (or the game didn't start), the
                                        others as `flow luau`
-flow shot <name> [--setup f] [--yaw deg] [--pitch deg] [--seconds N]
-flow clip <name> [--setup f] [--yaw deg] [--pitch deg] [--with Spec.case] [--seconds 10]
+flow shot <name> [--setup f] [--yaw deg] [--pitch deg] [--seconds N] [--quality 1-21]
+flow clip <name> [--setup f] [--yaw deg] [--pitch deg] [--with Spec.case] [--seconds 10] [--quality 1-21]
                                        (sessions) play with this worktree's code, run the setup on the Client (camera,
                                        overlay), save a screenshot (.jpg) or a video (.mp4; while a DevTest target runs, or
                                        for some seconds) in `clips/` next to the main checkout, print the path.
                                        --yaw/--pitch then fix the camera there (Scriptable; negative pitch looks down, -45
                                        for something at the feet); a game with its own first-person camera does better
                                        with its own probe in --setup. A clip holds its slot flow.json clip.maxMinutes (10)
-                                       at most: longer is refused, and a --with target still running then fails the clip
+                                       at most: longer is refused, and a --with target still running then fails the clip.
+                                       Captures run at flow.json studio.captureQuality (21) and set studio.quality (1) again
+                                       after, whatever ends them; --quality picks the capture's level
 flow console [slot] [--errors] [--json]
                                        errors and warnings of a slot that is in play; takes no slot (a job's own play has
                                        every line in its output log, below)

@@ -146,6 +146,14 @@ def luau(studio, code, dm):
         raise ToolError(f"{dm} datamodel is not available in {studio['mode']} mode")
     if dm in ("Server", "Client") and (hit := devtest(studio, code, dm)) is not None:
         return hit
+    if "flowquality=" in code:  # settings().Rendering: one per Studio, whichever datamodel sets it
+        want = [int(x) for x in re.search(r"Rendering, \{(\d+), (\d+)\}", code).groups()]
+        if len(studio.get("qualities", [])) >= studio.get("qualityBreaksAfter", 1e9):
+            raise ToolError("Quality broke")
+        was = studio.get("quality") or [5, 5]
+        studio["quality"] = want
+        studio.setdefault("qualities", []).append([*want, dm, studio["mode"]])
+        return f"flowquality={was[0]}/{was[1]}"
     if "<<flowlog|tap" in code:  # flow's output tap: a few lines of the game's own when it starts
         logs = studio.setdefault("logq", {})
         if dm not in logs:

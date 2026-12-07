@@ -654,6 +654,92 @@ def test_a_clip_holds_its_slot_only_so_long(world):
     assert world.state("leases.json") == {} or all(not v.get("job") for v in world.state("leases.json").values())
 
 
+def qualities(world, slot):
+    """The render quality levels a slot's Studio was set to, in order: [(QualityLevel, EditQualityLevel), ...]."""
+    return [tuple(q[:2]) for q in world.studio(slot).get("qualities", [])]
+
+
+def test_every_job_rests_at_quality_1(world):
+    rc, out, err = world.flow(world.session("a"), "luau", "-e", "return 5", "--slot", "s1", "--json")
+    assert rc == 0, err
+    assert qualities(world, "s1") == [(1, 1)]  # already the resting level after it: nothing put back
+    assert world.studio("s1")["qualities"][0][2] == "Edit"
+
+
+def test_a_capture_runs_at_21_and_puts_1_back(world):
+    tree = world.session("a")
+    rc, _, err = world.flow(tree, "shot", "look", "--slot", "s1")
+    assert rc == 0, err
+    assert qualities(world, "s1") == [(21, 21), (1, 1)]
+    assert [q[3] for q in world.studio("s1")["qualities"]] == ["Edit", "Edit"]  # set before play, back after it
+    rc, _, err = world.flow(tree, "clip", "bad", "--with", "Bad.fails", "--slot", "s2")
+    assert rc == 1 and "failed while it was recorded" in err
+    assert qualities(world, "s2") == [(21, 21), (1, 1)]
+
+
+def test_quality_flag_is_for_that_job_only(world):
+    tree = world.session("a")
+    assert world.flow(tree, "luau", "-e", "return 5", "--quality", "7", "--slot", "s1")[0] == 0
+    assert world.flow(tree, "clip", "c", "--seconds", "0.1", "--quality", "12", "--slot", "s1")[0] == 0
+    assert world.flow(tree, "test", "Good.one", "--quality", "4", "--slot", "s1")[0] == 0
+    assert qualities(world, "s1") == [(7, 7), (1, 1), (12, 12), (1, 1), (4, 4), (1, 1)]
+    for bad in ("0", "22", "high"):
+        rc, _, err = world.flow(tree, "luau", "-e", "return 5", "--quality", bad)
+        assert rc == 2 and "1 (lowest) to 21 (highest)" in err
+
+
+def test_the_quality_is_put_back_when_the_job_fails(world):
+    tree = world.session("a")
+    rc, _, err = world.flow(tree, "luau", "-e", "error('no')", "--quality", "9", "--slot", "s1")
+    assert rc == 1 and "error('no')" in err
+    rc, _, err = world.flow(tree, "luau", "-e", "sleep 30", "--timeout", "1", "--quality", "9", "--slot", "s1")
+    assert rc == 3 and "still runs" in err
+    rc, _, err = world.flow(tree, "clip", "slow", "--with", "Slow.long", "--timeout", "1", "--slot", "s1")
+    assert rc != 0
+    assert qualities(world, "s1") == [(9, 9), (1, 1), (9, 9), (1, 1), (21, 21), (1, 1)]
+    assert world.studio("s1")["mode"] == "Edit" and world.state("leases.json") == {}
+
+
+def test_quality_that_cant_be_put_back_warns_and_keeps_the_jobs_result(world):
+    world.studio("s1", qualityBreaksAfter=1)
+    rc, _, err = world.flow(world.session("a"), "luau", "-e", "return 5", "--quality", "9", "--slot", "s1")
+    assert rc == 0 and "couldn't put the render quality back to 1" in err and "next job sets it" in err
+    assert qualities(world, "s1") == [(9, 9)]
+
+
+def test_a_studio_that_refuses_the_quality_fails_the_job_and_says_how_to_turn_it_off(world):
+    world.studio("s1", qualityBreaksAfter=0)
+    rc, _, err = world.flow(world.session("a"), "luau", "-e", "return 5", "--slot", "s1")
+    assert rc == 1 and "refused the render quality" in err and '"quality": null' in err
+    assert world.state("leases.json") == {}
+
+
+def test_quality_levels_come_from_flow_json_and_a_slot_can_have_its_own(world):
+    slots = json.loads((world.main / "flow.json").read_text())["slots"]
+    slots["s1"]["quality"] = 2
+    settings(world, studio={"quality": 3, "captureQuality": 15}, slots=slots)
+    tree = world.session("a")
+    assert world.flow(tree, "luau", "-e", "return 5", "--slot", "s1")[0] == 0
+    assert world.flow(tree, "shot", "look", "--slot", "s2")[0] == 0
+    assert qualities(world, "s1") == [(2, 2)] and qualities(world, "s2") == [(15, 15), (3, 3)]
+
+
+def test_null_quality_leaves_studio_alone_and_a_flag_puts_back_what_was_there(world):
+    settings(world, studio={"quality": None, "captureQuality": None})
+    tree = world.session("a")
+    assert world.flow(tree, "shot", "look", "--slot", "s1")[0] == 0
+    assert qualities(world, "s1") == []
+    world.studio("s1", quality=[4, 6])
+    assert world.flow(tree, "luau", "-e", "return 5", "--quality", "20", "--slot", "s1")[0] == 0
+    assert qualities(world, "s1") == [(20, 20), (4, 6)]
+
+
+def test_a_bad_quality_in_flow_json_is_named(world):
+    settings(world, studio={"quality": 30})
+    rc, _, err = world.flow(world.session("a"), "luau", "-e", "return 5")
+    assert rc == 2 and "quality 30" in err and "1 to 21" in err
+
+
 # ------------------------------------------------------------- planning and proof
 
 PROOF = {"run": "r1", "lanes": {

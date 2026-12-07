@@ -164,9 +164,9 @@ def test_one_bad_call_doesnt_fail_the_job(world, how, tool):
 @pytest.mark.parametrize("how", ["drop", "lose", "crash", "hang"])
 def test_a_lost_start_never_runs_the_code_twice(world, how):
     tree = world.session("a")
-    assert luau(world, tree)[0] == 0  # the stage has the code now, so the next job's first Luau is its stamp check
+    assert luau(world, tree)[0] == 0  # the stage has the code now: the next job's stamp check, its quality, then the start
     before = sum(s.get("runs", 0) for s in world.studios().values())
-    world.fail(execute_luau=["pass", how])
+    world.fail(execute_luau=["pass", "pass", how])
     rc, out, err = luau(world, tree)
     assert rc == 0, err
     assert sum(s.get("runs", 0) for s in world.studios().values()) - before == 1
@@ -336,8 +336,8 @@ def test_devtest_survives_a_lost_call_and_runs_once(world, how):
     world.connect("s1")
     tree = world.session("a")
     assert luau(world, tree)[0] == 0
-    # the stamp, the play mark, the output taps and their first takes (Server, Client), ready, then the request
-    world.fail(execute_luau=["pass"] * 7 + [how])
+    # the stamp, the quality, the play mark, the output taps and their first takes (Server, Client), ready, the request
+    world.fail(execute_luau=["pass"] * 8 + [how])
     rc, out, err = devtest(world, tree, "Good.one")
     assert rc == 0, err
     assert world.studio("s1")["requests"] == 1

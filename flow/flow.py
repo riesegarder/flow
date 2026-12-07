@@ -15,6 +15,8 @@
   flow luau                    (session) run Luau in a free slot's Studio, with this worktree's code
   flow test                    (session) run DevTest specs in a free slot's Studio, with this worktree's code
   flow shot / clip / console   (session) a screenshot, a video, the errors of play
+  render quality               every job sets Studio's to flow.json studio.quality (1), shot and clip to
+                               studio.captureQuality (21) and back after; --quality 1-21 for one job
   flow studio check            which Studios flow can reach
   flow land                    (session) land this branch on main: rebase, checks, specs, push, one at a time
   flow run / lane / gate / board / why / report / health   parallel runs, kept in files
@@ -46,7 +48,7 @@ from flowui import busy
 
 print = flowui.say  # colored output, plain when piped
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: no subprocess ever pops up a console window
 
@@ -383,6 +385,9 @@ PROJECT_DEFAULTS = {
     # where test cases live: for new cases (`flow test --new-vs-base`), accept items and the tests-weakened check
     "tests": {"devtest": ["**/DevTest/Specs/*.luau"], "lune": ["tests/**/*.spec.luau"], "luneRun": "lune run test"},
     "clip": {"maxMinutes": 10},  # one `flow clip` holds its slot this long at most
+    # Studio's render quality (1-21, null: leave it as it is): every job sets quality, clip and shot captureQuality
+    # for the capture and quality again after. A slot's own "quality"/"captureQuality" in flow.json win.
+    "studio": {"quality": 1, "captureQuality": 21},
     "land": {"checks": []},
     # files that never reach Studio: when main moved only in these, `flow health` keeps its last result
     "health": {"ignore": ["docs/**", "**/*.md"]},
@@ -3712,11 +3717,12 @@ SLOW_BACKOFF = 15  # seconds a slot whose Studio answered too slowly is left alo
 
 
 @contextlib.contextmanager
-def job_studio(what, a, fresh=False, src=None, first=False):
+def job_studio(what, a, fresh=False, src=None, first=False, capture=False):
     """Everything a Studio job needs: yields (mcp, sid, slot, job, in_play, stamp) with this worktree's code in that
     Studio. Edit mode: pushed when the stage doesn't have it yet. In play (only in the session's own held slot):
     refused unless the running code is this worktree's. fresh: play an earlier job kept is stopped first. A slot flow
-    can't get into is left for another one (--slot: waits for it)."""
+    can't get into is left for another one (--slot: waits for it). The render quality is the job's (capture: the
+    capture level) while it runs, and the resting one again after, whatever ends it."""
     heal()
     src = src or synced_source()
     if is_stage(src):
@@ -3725,11 +3731,12 @@ def job_studio(what, a, fresh=False, src=None, first=False):
     while True:
         slot, job = acquire(what, src, a.slot, not a.no_wait, first, avoid, arrived)  # a retry keeps its place
         LAST.update(slot=slot, job=job)
-        mcp = StudioMCP()
+        mcp, back = StudioMCP(), None
         try:
             try:
                 mcp.__enter__()
                 sid, in_play, value = ready_studio(mcp, src, slot, job, fresh)
+                back = job_quality_on(mcp, sid, slot, a, capture, in_play)
             except (StudioError, OSError) as e:
                 kind = getattr(e, "kind", "unreachable")
                 studio_log(f"{what} on {slot}: {e}")
@@ -3766,8 +3773,38 @@ def job_studio(what, a, fresh=False, src=None, first=False):
                 except (StudioError, OSError) as e:
                     studio_log(f"the play log's last take: {e}")
                 end_play_log()
+            if back is not None:
+                quality_back(mcp, sid, slot, back)
             mcp.__exit__()
             finish(slot, job)
+
+
+def job_quality_on(mcp, sid, slot, a, capture, in_play):
+    """Set the job's render quality; returns the level to put back after the job (None: nothing to put back)."""
+    level = job_quality(a, slot, capture)
+    if level is None:
+        return None
+    try:
+        was = set_quality(mcp, sid, level, "Client" if in_play else "Edit")
+    except StudioError as e:
+        if e.kind != "refused":
+            raise
+        die(f"{slot}: Studio refused the render quality ({e}). {project_file().name} \"studio\": "
+            "{\"quality\": null, \"captureQuality\": null} leaves it alone", 1)
+    LAST["quality"] = level
+    rest = quality_levels(slot)[0]
+    back = (rest, rest) if rest is not None else was
+    return None if back == (level, level) else back
+
+
+def quality_back(mcp, sid, slot, back):
+    """Put the render quality back after a job; a Studio that doesn't answer gets it from its next job."""
+    try:
+        set_quality(mcp, sid, back)
+    except (StudioError, OSError) as e:
+        studio_log(f"{slot}: render quality not put back to {back}: {e}")
+        flowui.builtins.print(f"flow: {slot}: couldn't put the render quality back to {back[0]} ({e}); the slot's next "
+                              "job sets it", file=sys.stderr)
 
 
 def ready_studio(mcp, src, slot, job, fresh):
@@ -3815,6 +3852,60 @@ def ready_studio(mcp, src, slot, job, fresh):
 
 
 LAST = {}  # what the running command did, for the lane's journal: slot, job, note
+
+
+# ---------------------------------------------------------------- render quality
+# settings().Rendering is one per Studio process: set in Edit, play's Client and Server have it too.
+
+QUALITY_SET = """local r, want = settings().Rendering, {%d, %d}
+local function level(n) for _, l in Enum.QualityLevel:GetEnumItems() do if l.Value == n then return l end end end
+local was = r.QualityLevel.Value .. "/" .. r.EditQualityLevel.Value
+r.QualityLevel, r.EditQualityLevel = level(want[1]), level(want[2])
+return "flowquality=" .. was"""
+
+
+def quality_arg(text):
+    """argparse type of --quality: a level 1-21."""
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if not 1 <= n <= 21:
+        raise argparse.ArgumentTypeError("a quality level from 1 (lowest) to 21 (highest)")
+    return n
+
+
+def quality_levels(slot):
+    """(resting, capture) render quality of a slot: its flow.json entry over "studio"; None = leave Studio alone."""
+    p = project()
+    studio, own = p.get("studio") or {}, (p.get("slots") or {}).get(slot) or {}
+    out = []
+    for key in ("quality", "captureQuality"):
+        v = own.get(key, studio.get(key))
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 21):
+            die(f"{project_file().name}: {key} {v!r} (slot {slot}) isn't a level from 1 to 21 or null", 2)
+        out.append(v)
+    return tuple(out)
+
+
+def job_quality(a, slot, capture=False):
+    """The level a job runs at: --quality, else the slot's capture or resting level."""
+    rest, cap = quality_levels(slot)
+    return getattr(a, "quality", None) or (cap if capture else rest)
+
+
+def set_quality(mcp, sid, level, dm=None):
+    """Set both Rendering levels (a level, or (QualityLevel, EditQualityLevel)); returns what they were, the same way.
+    dm: the datamodel to run in (default: Edit when Studio has it, else Client)."""
+    if dm is None:
+        dms = mcp.mode(sid)[1]
+        dm = "Edit" if "Edit" in dms else "Client" if "Client" in dms else "Server"
+    q, e = level if isinstance(level, tuple) else (level, level)
+    out = mcp.luau(sid, QUALITY_SET % (q, e), dm, read_only=True)  # safe to repeat
+    m = re.search(r"flowquality=(\d+)/(\d+)", out)
+    if not m:
+        raise StudioError(f"setting the render quality answered: {out.strip()[:200]}", "refused")
+    return int(m.group(1)), int(m.group(2))
 
 
 def cmd_luau(a):
@@ -4236,7 +4327,8 @@ def run_sharded(a, what, src=None, first=False):
     procs = []
     for g in groups:
         cmd = me + ["test", *g, "--json", "--repeat", str(a.repeat)] + (["--timeout", str(a.timeout)] if a.timeout else []) \
-            + (["--no-retry"] if getattr(a, "no_retry", False) else []) + (["--first"] if first else [])
+            + (["--no-retry"] if getattr(a, "no_retry", False) else []) + (["--first"] if first else []) \
+            + (["--quality", str(a.quality)] if getattr(a, "quality", None) else [])
         procs.append(subprocess.Popen(cmd, cwd=tree, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                       encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
                                       env={**os.environ, "FLOW_SHARD": "1", "FLOW_NO_SPINNER": "1"}))
@@ -4377,7 +4469,7 @@ def luau_number(v):
 def capture_studio(what, a):
     """A slot in play, with the setup run on the Client: what a clip or a screenshot needs."""
     setup = setup_code(a.setup)
-    with job_studio(what, a) as (mcp, sid, slot, job, in_play, stamp):
+    with job_studio(what, a, capture=True) as (mcp, sid, slot, job, in_play, stamp):
         try:
             if not in_play:
                 start_play(mcp, sid, slot, job)
@@ -5964,7 +6056,7 @@ def cmd_test_base(a):
         if found["devtest"]:
             print(f"on base {base[:7]} with this branch's spec files: {', '.join(found['devtest'])}")
             job = argparse.Namespace(targets=found["devtest"], repeat=1, keep_play=False, timeout=a.timeout, slot=a.slot,
-                                     no_wait=a.no_wait, json=False, no_retry=True)
+                                     no_wait=a.no_wait, json=False, no_retry=True, quality=a.quality)
             got = run_targets(job, "flow test --new-vs-base", temp, False)
             for c in found["devtest"]:
                 t = got["cases"].get(c)
@@ -7294,8 +7386,11 @@ def main():
         s.add_argument("slot_pos", nargs="?", metavar="slot", help=text)
         s.add_argument("--slot", help=argparse.SUPPRESS)  # flow <= 1.1 spelling
 
-    def job_options(s):
+    def job_options(s, capture=False):
         s.add_argument("--slot", help="only this slot (default: any free connected one)")
+        s.add_argument("--quality", type=quality_arg, metavar="1-21", help="Studio's render quality for this job (default "
+                       + ("flow.json studio.captureQuality, 21" if capture else "flow.json studio.quality, 1")
+                       + "); the resting level is set again after")
         s.add_argument("--no-wait", action="store_true", help="exit 3 instead of queueing when no slot is free")
         s.add_argument("--json", action="store_true", help="machine-readable")
 
@@ -7441,7 +7536,7 @@ def main():
         if name == "clip":
             s.add_argument("--with", dest="with_", metavar="Spec.case", help="record while this DevTest target runs")
             s.add_argument("--timeout", type=float, help="seconds the target may go without progress")
-        job_options(s)
+        job_options(s, capture=True)
         s.set_defaults(fn=fn)
     s = sub.add_parser("console", help="errors and warnings of a slot that is in play")
     slot_option(s)

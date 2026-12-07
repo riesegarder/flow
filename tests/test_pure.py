@@ -82,3 +82,54 @@ def test_an_undone_rebase_leaves_the_branch_checked_out(tmp_path):
     git(tmp_path, "checkout", "-q", "--detach")
     flow.back_on(tmp_path, "work", sha)
     assert flow.git_out(["symbolic-ref", "--short", "HEAD"], tmp_path) == "work"
+
+
+def test_quality_flag_takes_levels_1_to_21():
+    import argparse
+    import pytest
+    assert flow.quality_arg("1") == 1 and flow.quality_arg("21") == 21
+    for bad in ("0", "22", "-3", "1.5", "max"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            flow.quality_arg(bad)
+
+
+def test_quality_levels_slot_over_studio_and_the_flag_over_both(monkeypatch):
+    import argparse
+    import pytest
+    cfg = {"studio": {"quality": 1, "captureQuality": 21}, "slots": {"z1": {"placeId": 1, "captureQuality": 18},
+                                                                     "z2": {"placeId": 2, "quality": None}}}
+    monkeypatch.setattr(flow, "_PROJECT", cfg)
+    assert flow.quality_levels("z1") == (1, 18) and flow.quality_levels("z2") == (None, 21)
+    assert flow.quality_levels("z9") == (1, 21)
+    none, five = argparse.Namespace(), argparse.Namespace(quality=5)
+    assert flow.job_quality(none, "z1") == 1 and flow.job_quality(none, "z1", capture=True) == 18
+    assert flow.job_quality(five, "z1") == 5 and flow.job_quality(five, "z1", capture=True) == 5
+    assert flow.job_quality(none, "z2") is None
+    for bad in (0, 22, "1", True, 2.5):
+        monkeypatch.setattr(flow, "_PROJECT", {"studio": {"quality": bad}})
+        with pytest.raises(SystemExit):
+            flow.quality_levels("z1")
+
+
+def test_set_quality_runs_where_studio_has_a_datamodel_and_reads_what_was_there():
+    import pytest
+
+    class Mcp:
+        def __init__(self, dms, answer="flowquality=3/4"):
+            self.dms, self.answer, self.calls = dms, answer, []
+
+        def mode(self, sid):
+            return ("Edit" if "Edit" in self.dms else "Play"), set(self.dms)
+
+        def luau(self, sid, code, dm, read_only=False):
+            self.calls.append((dm, code, read_only))
+            return self.answer
+
+    m = Mcp({"Edit"})
+    assert flow.set_quality(m, "s", 21) == (3, 4)
+    assert m.calls[0][0] == "Edit" and "Rendering, {21, 21}" in m.calls[0][1] and m.calls[0][2]
+    m = Mcp({"Client", "Server"})
+    flow.set_quality(m, "s", (2, 7))
+    assert m.calls[0][0] == "Client" and "Rendering, {2, 7}" in m.calls[0][1]
+    with pytest.raises(flow.StudioError):
+        flow.set_quality(Mcp({"Edit"}, "nope"), "s", 1)
